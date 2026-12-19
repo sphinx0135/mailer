@@ -92,11 +92,11 @@ Spec defaults already aligned: IMAP first (then Gmail, Graph), folder fallback a
 - Spec acceptance criteria pass.
 
 ## Current Status
-- Phase 1 started.
+- Phase 1 complete: scaffold, CLI smoke test, `.gitignore`, `handoff.md`.
+- Phase 2 complete: core models/contracts/config validation, SQLite schema/init, runtime/LLM interfaces, baseline tests passing.
 - Decisions 1A/2A/3A/4A recorded.
 
 ## Next Actions
-1. Complete Phase 1 scaffold/files.
-2. Verify basic CLI/help runs.
-3. Clear temp/cache artifacts.
-4. Ask user to commit (recommended message provided).
+1. Ask user to commit Phase 2 (recommended message below).
+2. Start Phase 3 (IMAP adapter + auth + doctor checks).
+3. After each phase: run verification, clear temp/cache, ask user to commit.
