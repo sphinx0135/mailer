@@ -61,3 +61,7 @@ temp/
 
 # Project temp artifacts
 opencode.json
+
+#Graphify
+graphify-out/
+semantic_extract.py
