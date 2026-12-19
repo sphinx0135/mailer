@@ -1,4 +1,4 @@
-from inboxtriage.core.models import Category, Classification, Decision, DecisionSource, IntendedAction, NormalizedMessage
+from mailer.core.models import Category, Classification, Decision, DecisionSource, IntendedAction, NormalizedMessage
 
 
 def test_unknown_category_fallback():

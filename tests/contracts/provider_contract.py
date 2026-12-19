@@ -3,7 +3,7 @@
 Real adapter contract tests will use these assertions against fake/provider fixtures.
 """
 
-from inboxtriage.core.contracts import MailProvider
+from mailer.core.contracts import MailProvider
 
 
 def assert_provider_contract_shape(provider: MailProvider) -> None:

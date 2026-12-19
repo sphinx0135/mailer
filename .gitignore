@@ -37,8 +37,8 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Local runtime/state (InboxTriage)
-.inboxtriage/
+# Local runtime/state (mailer)
+.mailer/
 *.sqlite
 *.sqlite3
 *.db

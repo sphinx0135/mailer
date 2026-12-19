@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from inboxtriage.storage.db import connect, init_db, upsert_account
+from mailer.storage.db import connect, init_db, upsert_account
 
 
 def test_init_db_and_upsert_account(tmp_path: Path):

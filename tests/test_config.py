@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from inboxtriage.core.config import AppConfig, ConfigError, config_from_dict, save_config, load_config
+from mailer.core.config import AppConfig, ConfigError, config_from_dict, save_config, load_config
 
 
 def test_config_roundtrip(tmp_path: Path):

@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any, Optional
+
+from ..providers.imap import IMAPConfig, IMAPProvider
+from ..storage.db import default_db_path
+from .config import AppConfig, default_config_path
+from .secrets import SecretError, get_secret
+
+
+@dataclass(slots=True)
+class DoctorCheck:
+    name: str
+    ok: bool
+    detail: str
+
+
+def run_doctor(cfg: AppConfig) -> dict[str, Any]:
+    checks: list[DoctorCheck] = []
+    checks.append(DoctorCheck("config_path", True, str(default_config_path())))
+    checks.append(DoctorCheck("db_path", True, str(default_db_path())))
+    checks.append(DoctorCheck("provider", True, cfg.provider.type))
+
+    caps: Optional[dict[str, Any]] = None
+    if cfg.provider.type == "imap":
+        try:
+            secret = get_secret(account_id=cfg.provider.account_id, username=cfg.provider.username)
+            imap = IMAPProvider(
+                IMAPConfig(
+                    host=cfg.provider.host,
+                    port=cfg.provider.port,
+                    security=cfg.provider.security,
+                    username=cfg.provider.username,
+                    password=secret.value,
+                    inbox_folder=cfg.provider.inbox_folder,
+                    archive_folder=cfg.provider.archive_folder,
+                    account_id=cfg.provider.account_id,
+                )
+            )
+            imap.authenticate()
+            caps_obj = imap.declare_capabilities()
+            caps = asdict(caps_obj)
+            checks.append(DoctorCheck("imap_auth", True, f"authenticated as {cfg.provider.username} ({secret.source})"))
+            checks.append(DoctorCheck("imap_folder", True, f"inbox={cfg.provider.inbox_folder} archive={cfg.provider.archive_folder}"))
+            checks.append(DoctorCheck("tagging_mode", True, caps_obj.tagging_mode))
+            imap.close()
+        except SecretError as e:
+            checks.append(DoctorCheck("imap_auth", False, str(e)))
+        except Exception as e:
+            checks.append(DoctorCheck("imap_auth", False, f"{type(e).__name__}: {e}"))
+    else:
+        checks.append(DoctorCheck("provider_supported", False, f"{cfg.provider.type} adapter not implemented yet (Phase 7)"))
+
+    return {
+        "ok": all(c.ok for c in checks),
+        "checks": [asdict(c) for c in checks],
+        "capabilities": caps,
+    }

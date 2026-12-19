@@ -1,8 +1,8 @@
-# InboxTriage: Implementation Specification
+# mailer: Implementation Specification
 
 **Status:** Consolidated v1 spec (merges drafts v1 to v5)
 **Audience:** The implementing model or developer. This document describes behavior and requirements only. It contains no code by design.
-**Placeholder name:** `inboxtriage` (command and project name, to be replaced)
+**Placeholder name:** `mailer` (command and project name, to be replaced)
 
 **How to read this document:**
 - Items marked **[Default]** are decisions made on the user's behalf that they have not yet explicitly confirmed. Implement them as written; they are listed again in the Open Questions appendix.
@@ -12,7 +12,7 @@
 
 ## 1. Overview
 
-InboxTriage is an installable, cross-platform command-line tool that processes large backlogs of unread email. It classifies each message into a fixed category set using any OpenAI-compatible LLM endpoint (local or external), tags each message, and archives only low-value categories. It works with any email platform for which an adapter exists.
+mailer is an installable, cross-platform command-line tool that processes large backlogs of unread email. It classifies each message into a fixed category set using any OpenAI-compatible LLM endpoint (local or external), tags each message, and archives only low-value categories. It works with any email platform for which an adapter exists.
 
 ### 1.1 Core Capabilities
 
@@ -438,7 +438,7 @@ The wizard is skippable and re-runnable, each step is drivable by flags for non-
 Layout reference, for orientation only:
 
 ```
- ┌─ inboxtriage ─ classify ─ user@example.com ─ imap ─────────────┐
+ ┌─ mailer ─ classify ─ user@example.com ─ imap ─────────────┐
  │ Progress  [██████████░░░░░░░░░░]  2,140 / 5,000   ETA 06:12    │
  │ Cache hits 1,310   LLM calls 84   Errors 3   14.2 msg/s        │
  │                                                                │
@@ -567,7 +567,7 @@ These have **[Default]** answers baked into the spec above. Confirm or overrule 
 4. **Category list and archive policy:** is the default taxonomy right for your inbox?
 5. **BYO OAuth credentials for v1:** comfortable with users registering their own Google or Microsoft app, with IMAP app-password as the easy path?
 6. **Audience:** just you and technical friends, or a public open-source release? This changes how much polish the wizard and docs need.
-7. **Name:** command and project name, or keep the `inboxtriage` placeholder?
+7. **Name:** command and project name, or keep the `mailer` placeholder?
 8. **Ollama one-shot behavior:** stop when the command ends (default), or lean on the interactive shell?
 9. **External Ollama default:** use as-is with no control (default), or also offer a takeover option with a warning?
 10. **Memory estimation:** warn only (default), or refuse to load models that seem too large?

@@ -25,17 +25,17 @@ class ConfigError(ValueError):
 def default_config_dir() -> Path:
     if os.name == "nt":
         base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "inboxtriage"
+        return Path(base) / "mailer"
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    return Path(xdg) / "inboxtriage" if xdg else Path.home() / ".config" / "inboxtriage"
+    return Path(xdg) / "mailer" if xdg else Path.home() / ".config" / "mailer"
 
 
 def default_state_dir() -> Path:
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "inboxtriage"
+        return Path(base) / "mailer"
     xdg = os.environ.get("XDG_STATE_HOME")
-    return Path(xdg) / "inboxtriage" if xdg else Path.home() / ".local" / "state" / "inboxtriage"
+    return Path(xdg) / "mailer" if xdg else Path.home() / ".local" / "state" / "mailer"
 
 
 @dataclass(slots=True)
@@ -56,7 +56,7 @@ class LLMConfig:
     provider: str = "openai_compatible"  # openai_compatible | ollama_external | ollama_managed
     base_url: str = "http://localhost:11434/v1"
     model: str = ""
-    api_key_env: str = "INBOXTRIAGE_LLM_API_KEY"
+    api_key_env: str = "mailer_LLM_API_KEY"
     timeout_seconds: int = 60
     max_retries: int = 3
     temperature: float = 0.0

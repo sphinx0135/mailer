@@ -1,8 +1,8 @@
-# InboxTriage Handoff
+# mailer Handoff
 
 ## Context
-- Repo currently contains the product/implementation spec: `inboxtriage-spec.md`.
-- Goal: implement InboxTriage per spec, working phase-by-phase.
+- Repo currently contains the product/implementation spec: `mailer-spec.md`.
+- Goal: implement mailer per spec, working phase-by-phase.
 - Workflow rule: after each phase is complete, clear any temp/cache data, then ask the user to commit with a recommended commit message.
 
 ## Confirmed Decisions (from Open Questions)
@@ -11,19 +11,19 @@
 - `3A` Memory/fit estimation: conservative estimate + prominent warning; require confirmation to proceed (no hard block by default).
 - `4A` Other local runtimes: Ollama-only in v1, but design a small internal `LocalModelRuntime` interface (start/stop/health/models/pull) to allow future adapters (e.g., llama.cpp server, LM Studio).
 
-Spec defaults already aligned: IMAP first (then Gmail, Graph), folder fallback acceptable, headers-only default, default taxonomy/archive policy, BYO OAuth with IMAP app-password easy path, `inboxtriage` name placeholder.
+Spec defaults already aligned: IMAP first (then Gmail, Graph), folder fallback acceptable, headers-only default, default taxonomy/archive policy, BYO OAuth with IMAP app-password easy path, `mailer` name placeholder.
 
 ## Phase Plan
 
 ### Phase 1 — Foundation (in progress)
 **Scope**
 - Add `.gitignore` (Python, venv, caches, local state, secrets, temp).
-- Create Python package scaffold (`src/inboxtriage`), `pyproject.toml`, minimal CLI entrypoint.
+- Create Python package scaffold (`src/mailer`), `pyproject.toml`, minimal CLI entrypoint.
 - Add minimal `README.md` with dev/run notes.
 - Establish baseline project layout for core/provider/llm/cli/tests.
 
 **Exit criteria**
-- `python -m inboxtriage --help` (or equivalent) runs locally.
+- `python -m mailer --help` (or equivalent) runs locally.
 - No temp/cache files left behind.
 
 ### Phase 2 — Core Domain & Contracts

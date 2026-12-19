@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import imaplib
+import re
+from dataclasses import dataclass
+from email import message_from_bytes
+from email.header import decode_header, make_header
+from email.message import Message
+from typing import Iterable, Optional, Sequence
+
+from ..core.contracts import ApplyActionRequest, ApplyActionResult, MailProvider, MessageSummaryPage, ProviderCapabilities, TargetFilter
+from ..core.models import IntendedAction, NormalizedMessage
+
+
+def _decode(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    try:
+        return str(make_header(decode_header(value)))
+    except Exception:
+        return value
+
+
+def _addr_parts(raw: str) -> tuple[Optional[str], Optional[str]]:
+    raw = _decode(raw)
+    m = re.search(r"(?:(?P<name>.*?))?\s*<(?P<addr>[^>]+)>", raw)
+    if m:
+        name = (m.group("name") or "").strip().strip('"') or None
+        return m.group("addr").strip(), name
+    raw = raw.strip()
+    return (raw or None), None
+
+
+def _bool_flag(flags: list[bytes], name: bytes) -> bool:
+    n = name.lower()
+    return any(n == f.lower() or n in f.lower() for f in flags)
+
+
+@dataclass
+class IMAPConfig:
+    host: str
+    port: int = 993
+    security: str = "ssl"
+    username: str = ""
+    password: str = ""
+    inbox_folder: str = "INBOX"
+    archive_folder: str = "Archive"
+    account_id: str = "default"
+
+
+class IMAPProvider(MailProvider):
+    provider_name = "imap"
+
+    def __init__(self, config: IMAPConfig, connection_factory=None):
+        self.config = config
+        self.conn: Optional[imaplib.IMAP4] = None
+        self.capabilities: set[str] = set()
+        self.uidvalidity: Optional[int] = None
+        self.selected_folder: Optional[str] = None
+        self._connection_factory = connection_factory
+
+    def _require_conn(self) -> imaplib.IMAP4:
+        if self.conn is None:
+            raise RuntimeError("IMAP not connected. Call authenticate() first.")
+        return self.conn
+
+    def authenticate(self) -> None:
+        if self._connection_factory is not None:
+            conn = self._connection_factory(self.config)
+        elif self.config.security == "ssl":
+            conn = imaplib.IMAP4_SSL(self.config.host, self.config.port)
+        else:
+            conn = imaplib.IMAP4(self.config.host, self.config.port)
+            if self.config.security == "starttls":
+                conn.starttls()
+        typ, _ = conn.login(self.config.username, self.config.password)
+        if typ != "OK":
+            raise RuntimeError("IMAP login failed")
+        self.conn = conn
+        self._refresh_capabilities()
+        self._select(self.config.inbox_folder)
+
+    def _refresh_capabilities(self) -> None:
+        conn = self._require_conn()
+        typ, data = conn.capability()
+        caps: set[str] = set()
+        if typ == "OK" and data:
+            for chunk in data:
+                if isinstance(chunk, bytes):
+                    caps.update(part.upper() for part in chunk.decode(errors="ignore").split())
+        self.capabilities = caps
+
+    def _select(self, folder: str, readonly: bool = True) -> None:
+        conn = self._require_conn()
+        # readonly=True preserves read/unread state by avoiding implicit flag changes.
+        typ, data = conn.select(f'"{folder}"', readonly=readonly)
+        if typ != "OK":
+            raise RuntimeError(f"Could not select folder: {folder}")
+        self.selected_folder = folder
+        self.uidvalidity = self._parse_uidvalidity(data)
+
+    def _parse_uidvalidity(self, select_data) -> Optional[int]:
+        conn = self._require_conn()
+        # imaplib may expose UIDVALIDITY via response(); also parse select_data defensively.
+        try:
+            typ, resp = conn.response("UIDVALIDITY")
+            if typ == "OK" and resp and resp[0]:
+                return int(resp[0])
+        except Exception:
+            pass
+        for item in select_data or []:
+            if isinstance(item, bytes):
+                m = re.search(br"UIDVALIDITY\s+(\d+)", item, re.IGNORECASE)
+                if m:
+                    return int(m.group(1))
+        return None
+
+    def list_targets(self, target: TargetFilter, page_token: Optional[str] = None) -> MessageSummaryPage:
+        conn = self._require_conn()
+        if self.selected_folder != target.mailbox:
+            self._select(target.mailbox, readonly=True)
+        criteria = "UNSEEN" if target.unread_only else "ALL"
+        typ, data = conn.uid("SEARCH", None, criteria)
+        if typ != "OK":
+            raise RuntimeError("IMAP search failed")
+        ids = (data[0] or b"").decode(errors="ignore").split() if data and data[0] else []
+        start = int(page_token or "0")
+        max_n = target.max_messages or len(ids)
+        page = ids[start : start + max_n]
+        next_token = str(start + len(page)) if (start + len(page)) < len(ids) and not target.max_messages else None
+        # if max_messages is used, we intentionally return one page for the run cap
+        return MessageSummaryPage(message_ids=page, next_page_token=next_token)
+
+    def fetch_summaries(self, message_ids: Sequence[str]) -> list[NormalizedMessage]:
+        conn = self._require_conn()
+        if not message_ids:
+            return []
+        if self.selected_folder is None:
+            self._select(self.config.inbox_folder, readonly=True)
+        uid_set = ",".join(message_ids)
+        # BODY.PEEK[...] ensures read/unread is not modified.
+        typ, data = conn.uid("FETCH", uid_set, "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID LIST-UNSUBSCRIBE LIST-ID)])")
+        if typ != "OK":
+            raise RuntimeError("IMAP fetch failed")
+        out: list[NormalizedMessage] = []
+        for item in data or []:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            meta = item[0].decode(errors="ignore") if isinstance(item[0], bytes) else str(item[0])
+            raw = item[1] if isinstance(item[1], (bytes, bytearray)) else b""
+            uid_m = re.search(r"UID\s+(\d+)", meta)
+            uid = uid_m.group(1) if uid_m else ""
+            flags = [f.encode() if isinstance(f, str) else f for f in re.findall(r"\\[^\s)]+", meta)]
+            msg: Message = message_from_bytes(raw)
+            sender_addr, sender_name = _addr_parts(msg.get("From", ""))
+            out.append(
+                NormalizedMessage(
+                    provider=self.provider_name,
+                    account_id=self.config.account_id,
+                    message_id=uid,
+                    thread_id=None,
+                    sender_address=sender_addr,
+                    sender_name=sender_name,
+                    subject=_decode(msg.get("Subject")),
+                    date=_decode(msg.get("Date")),
+                    unsubscribe=_decode(msg.get("List-Unsubscribe")) or None,
+                    list_id=_decode(msg.get("List-Id")) or None,
+                    preview=None,
+                    unread=not _bool_flag(flags, b"\\Seen"),
+                    starred=_bool_flag(flags, b"\\Flagged"),
+                    important=None,
+                    folder=self.selected_folder,
+                    uidvalidity=self.uidvalidity,
+                    headers={
+                        "Message-ID": _decode(msg.get("Message-ID")),
+                        "List-Unsubscribe": _decode(msg.get("List-Unsubscribe")),
+                        "List-Id": _decode(msg.get("List-Id")),
+                    },
+                )
+            )
+        return out
+
+    def ensure_tag_destinations(self, categories: Iterable[str]) -> dict[str, str]:
+        # Phase 3 baseline: folder fallback support; keyword support detected later.
+        conn = self._require_conn()
+        mapping: dict[str, str] = {}
+        for cat in categories:
+            folder = f"AI/{cat}"
+            # CREATE is idempotent enough for our use; ignore "already exists" errors.
+            conn.create(f'"{folder}"')
+            mapping[cat] = folder
+        return mapping
+
+    def apply_action(self, request: ApplyActionRequest) -> ApplyActionResult:
+        conn = self._require_conn()
+        msg = request.message
+        folder = msg.folder or self.config.inbox_folder
+        if self.selected_folder != folder:
+            self._select(folder, readonly=False)
+        before_location = f"{folder}:{msg.message_id}"
+        before_tags: list[str] = []
+        if request.intended_action == IntendedAction.NOOP:
+            return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=before_location, before_tags=before_tags, after_tags=before_tags)
+        if request.intended_action != IntendedAction.TAG_AND_ARCHIVE or not request.destination_folder:
+            return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=before_location, before_tags=before_tags, after_tags=before_tags)
+
+        dest = request.destination_folder
+        # Prefer MOVE; fallback to COPY + STORE \Deleted + UID EXPUNGE.
+        moved = False
+        if "MOVE" in self.capabilities:
+            typ, _ = conn.uid("MOVE", msg.message_id, f'"{dest}"')
+            moved = typ == "OK"
+        if not moved:
+            typ, _ = conn.uid("COPY", msg.message_id, f'"{dest}"')
+            if typ != "OK":
+                return ApplyActionResult(message_id=msg.message_id, ok=False, before_location=before_location, after_location=before_location, error="IMAP COPY failed")
+            typ, _ = conn.uid("STORE", msg.message_id, "+FLAGS.SILENT", r"(\Deleted)")
+            if typ != "OK":
+                return ApplyActionResult(message_id=msg.message_id, ok=False, before_location=before_location, after_location=before_location, error="IMAP delete-flag failed")
+            # UID EXPUNGE if supported; else EXPUNGE (best-effort, scoped risk noted by spec requires UID expunge when possible)
+            if "UIDPLUS" in self.capabilities:
+                conn.uid("EXPUNGE", msg.message_id)
+            else:
+                conn.expunge()
+        after_location = f"{dest}:unknown"  # UID changes after move/copy; real impl should resolve new UID
+        return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=after_location, before_tags=before_tags, after_tags=before_tags)
+
+    def reverse_action(self, action_log_entry: dict) -> ApplyActionResult:
+        # Minimal scaffold; full undo implemented in Phase 6 with actions_log integration.
+        return ApplyActionResult(message_id=str(action_log_entry.get("message_id")), ok=False, error="IMAP undo not implemented yet")
+
+    def declare_capabilities(self) -> ProviderCapabilities:
+        caps = {c.upper() for c in self.capabilities}
+        return ProviderCapabilities(
+            provider=self.provider_name,
+            supports_multiple_tags=False,
+            supports_tag_without_move="PERMANENTFLAGS" in caps,  # refined in later phase
+            supports_archive_semantics=True,
+            supports_server_preview=False,
+            supports_importance_flag=False,
+            supports_batch_mutation=True,
+            has_stable_message_ids=False,  # UID scoped by UIDVALIDITY
+            tagging_mode="folders",
+            notes=["IMAP baseline adapter (Phase 3 scaffold)"]
+        )
+
+    def close(self) -> None:
+        if self.conn is None:
+            return
+        try:
+            self.conn.logout()
+        finally:
+            self.conn = None
