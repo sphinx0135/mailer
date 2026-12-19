@@ -1,6 +1,6 @@
 # mailer
 
-Spec-driven CLI for inbox triage (see `mailer-spec.md`). Implementation is in progress.
+Spec-driven CLI for inbox triage (see `inboxtriage-spec.md`). Implementation is in progress.
 
 ## Dev (Phase 1 scaffold)
 

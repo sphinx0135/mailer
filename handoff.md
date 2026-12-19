@@ -1,7 +1,7 @@
 # mailer Handoff
 
 ## Context
-- Repo currently contains the product/implementation spec: `mailer-spec.md`.
+- Repo currently contains the product/implementation spec: `inboxtriage-spec.md`.
 - Goal: implement mailer per spec, working phase-by-phase.
 - Workflow rule: after each phase is complete, clear any temp/cache data, then ask the user to commit with a recommended commit message.
 
@@ -94,9 +94,11 @@ Spec defaults already aligned: IMAP first (then Gmail, Graph), folder fallback a
 ## Current Status
 - Phase 1 complete: scaffold, CLI smoke test, `.gitignore`, `handoff.md`.
 - Phase 2 complete: core models/contracts/config validation, SQLite schema/init, runtime/LLM interfaces, baseline tests passing.
-- Decisions 1A/2A/3A/4A recorded.
+- Phase 3 complete (baseline): IMAP adapter (PEEK fetch/UIDVALIDITY/capability capture/MOVE fallback scaffold), secret resolution (env/keyring), `doctor`/`init` CLI wiring, fake IMAP tests.
+- Rename applied: package/CLI/imports use `mailer` (`src/mailer`, `python -m mailer`); spec file remains `inboxtriage-spec.md`.
+- Verification: `$env:PYTHONPATH="src"; python -m pytest -q` passes (9 tests). Temp/cache cleaned.
 
 ## Next Actions
-1. Ask user to commit Phase 2 (recommended message below).
-2. Start Phase 3 (IMAP adapter + auth + doctor checks).
+1. Commit current Phase 3 + rename-alignment state (recommended message below).
+2. Start Phase 4 (classification pipeline + LLM adapters + classify/report/explain/review).
 3. After each phase: run verification, clear temp/cache, ask user to commit.
