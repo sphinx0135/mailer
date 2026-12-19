@@ -1,0 +1,7 @@
+[
+  {"message_id": "m1", "sender_address": "billing@bank.example", "subject": "Your statement is ready", "unread": true},
+  {"message_id": "m2", "sender_address": "promo@shop.example", "subject": "Huge SALE today", "list_id": "<promo.shop>", "unsubscribe": "<mailto:unsub@shop>", "unread": true},
+  {"message_id": "m3", "sender_address": "friend@example.com", "subject": "Dinner next week?", "unread": true},
+  {"message_id": "m4", "sender_address": "news@list.example", "subject": "Weekly newsletter", "list_id": "<news.list>", "unsubscribe": "<mailto:u@list>", "unread": true},
+  {"message_id": "m5", "sender_address": "promo@shop.example", "subject": "SALE ends soon", "list_id": "<promo.shop>", "unsubscribe": "<mailto:unsub@shop>", "unread": true}
+]

@@ -176,3 +176,112 @@ def record_action(
             utc_now_iso(),
         ),
     )
+
+
+def start_run(conn: sqlite3.Connection, *, run_id: str, provider: str, account_id: str, mode: str, config_snapshot: dict[str, Any]) -> None:
+    conn.execute(
+        """
+        INSERT INTO runs(run_id, provider, account_id, mode, started_at, counts_json, config_snapshot_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (run_id, provider, account_id, mode, utc_now_iso(), dump_json({}), dump_json(config_snapshot)),
+    )
+
+
+def finish_run(conn: sqlite3.Connection, *, run_id: str, counts: dict[str, Any]) -> None:
+    conn.execute(
+        "UPDATE runs SET ended_at=?, counts_json=? WHERE run_id=?",
+        (utc_now_iso(), dump_json(counts), run_id),
+    )
+
+
+def upsert_message(conn: sqlite3.Connection, msg: dict[str, Any]) -> None:
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO messages(
+            provider, account_id, message_id, thread_id, sender_address, sender_name, subject, date,
+            status, category, confidence, source, intended_action, model_used, error_text,
+            folder, uidvalidity, current_location, unread, starred, important, created_at, updated_at
+        ) VALUES (
+            :provider, :account_id, :message_id, :thread_id, :sender_address, :sender_name, :subject, :date,
+            :status, :category, :confidence, :source, :intended_action, :model_used, :error_text,
+            :folder, :uidvalidity, :current_location, :unread, :starred, :important, :created_at, :updated_at
+        )
+        ON CONFLICT(provider, account_id, message_id) DO UPDATE SET
+            thread_id=excluded.thread_id,
+            sender_address=excluded.sender_address,
+            sender_name=excluded.sender_name,
+            subject=excluded.subject,
+            date=excluded.date,
+            status=excluded.status,
+            category=excluded.category,
+            confidence=excluded.confidence,
+            source=excluded.source,
+            intended_action=excluded.intended_action,
+            model_used=excluded.model_used,
+            error_text=excluded.error_text,
+            folder=excluded.folder,
+            uidvalidity=excluded.uidvalidity,
+            current_location=excluded.current_location,
+            unread=excluded.unread,
+            starred=excluded.starred,
+            important=excluded.important,
+            updated_at=excluded.updated_at
+        """,
+        {**msg, "created_at": msg.get("created_at", now), "updated_at": now},
+    )
+
+
+def get_message(conn: sqlite3.Connection, provider: str, account_id: str, message_id: str) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM messages WHERE provider=? AND account_id=? AND message_id=?",
+        (provider, account_id, message_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_messages_for_run_view(conn: sqlite3.Connection, provider: str, account_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT * FROM messages WHERE provider=? AND account_id=?
+        ORDER BY updated_at DESC LIMIT ?
+        """,
+        (provider, account_id, limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_sender_rule(conn: sqlite3.Connection, provider: str, account_id: str, sender_address: str) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM sender_rules WHERE provider=? AND account_id=? AND lower(sender_address)=lower(?)",
+        (provider, account_id, sender_address),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_sender_rule(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    account_id: str,
+    sender_address: str,
+    category: str,
+    confidence: float,
+    evidence_count: int,
+    source: str,
+) -> None:
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO sender_rules(provider, account_id, sender_address, category, confidence, evidence_count, source, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, account_id, sender_address) DO UPDATE SET
+            category=excluded.category,
+            confidence=excluded.confidence,
+            evidence_count=excluded.evidence_count,
+            source=excluded.source,
+            updated_at=excluded.updated_at
+        """,
+        (provider, account_id, sender_address.lower(), category, confidence, evidence_count, source, now, now),
+    )
