@@ -152,53 +152,61 @@ def classify_messages(
         else:
             to_classify.append(msg)
 
+    interrupted = False
     batch_size = max(1, cfg.llm.messages_per_call)
-    for i in range(0, len(to_classify), batch_size):
-        batch = to_classify[i : i + batch_size]
-        try:
-            resp = classifier.classify_batch(batch)
-            counts["llm_calls"] += 1
-            by_id = {c.message_id: c for c in resp.classifications}
-            for msg in batch:
-                cls = by_id.get(msg.message_id)
-                if cls is None:
-                    cls = Classification(message_id=msg.message_id, category=Category.UNKNOWN, confidence=0.0, reason="missing-from-llm-response", source=DecisionSource.OVERRIDE, model=getattr(classifier, "model", None))
-                else:
-                    cls = Classification(
-                        message_id=msg.message_id,
-                        category=cls.normalized_category(),
-                        confidence=cls.confidence,
-                        reason=cls.reason,
-                        source=DecisionSource.LLM,
-                        model=cls.model or getattr(classifier, "model", None),
-                    )
-                cls = apply_safety_overrides(msg, cls, cfg)
-                action = compute_intended_action(cfg, cls.category, tagging_mode=tagging_mode, starred=msg.starred, important=msg.important)
-                upsert_message(conn, _message_row(msg, status=MessageStatus.CLASSIFIED, classification=cls, intended_action=action))
-                decisions.append(Decision(message=msg, classification=cls, intended_action=action))
-                counts["classified"] += 1
+    try:
+        for i in range(0, len(to_classify), batch_size):
+            batch = to_classify[i : i + batch_size]
+            try:
+                resp = classifier.classify_batch(batch)
+                counts["llm_calls"] += 1
+                by_id = {c.message_id: c for c in resp.classifications}
+                for msg in batch:
+                    cls = by_id.get(msg.message_id)
+                    if cls is None:
+                        cls = Classification(message_id=msg.message_id, category=Category.UNKNOWN, confidence=0.0, reason="missing-from-llm-response", source=DecisionSource.OVERRIDE, model=getattr(classifier, "model", None))
+                    else:
+                        cls = Classification(
+                            message_id=msg.message_id,
+                            category=cls.normalized_category(),
+                            confidence=cls.confidence,
+                            reason=cls.reason,
+                            source=DecisionSource.LLM,
+                            model=cls.model or getattr(classifier, "model", None),
+                        )
+                    cls = apply_safety_overrides(msg, cls, cfg)
+                    action = compute_intended_action(cfg, cls.category, tagging_mode=tagging_mode, starred=msg.starred, important=msg.important)
+                    upsert_message(conn, _message_row(msg, status=MessageStatus.CLASSIFIED, classification=cls, intended_action=action))
+                    decisions.append(Decision(message=msg, classification=cls, intended_action=action))
+                    counts["classified"] += 1
 
-                sender = (msg.sender_address or "").lower()
-                if sender and _eligible_for_sender_cache(cls.category) and _is_bulk_signal(msg) and sender_counts.get(sender, 0) >= cfg.behavior.min_sender_count_for_cache and cls.category != Category.UNKNOWN:
-                    upsert_sender_rule(
-                        conn,
-                        provider=cfg.provider.type,
-                        account_id=cfg.provider.account_id,
-                        sender_address=sender,
-                        category=cls.category.value,
-                        confidence=cls.confidence,
-                        evidence_count=sender_counts.get(sender, 0),
-                        source="llm",
-                    )
-        except Exception as e:
-            for msg in batch:
-                upsert_message(conn, _message_row(msg, status=MessageStatus.ERROR, classification=None, intended_action=IntendedAction.NOOP, error_text=f"{type(e).__name__}: {e}"))
-                counts["errors"] += 1
-        conn.commit()
+                    sender = (msg.sender_address or "").lower()
+                    if sender and _eligible_for_sender_cache(cls.category) and _is_bulk_signal(msg) and sender_counts.get(sender, 0) >= cfg.behavior.min_sender_count_for_cache and cls.category != Category.UNKNOWN:
+                        upsert_sender_rule(
+                            conn,
+                            provider=cfg.provider.type,
+                            account_id=cfg.provider.account_id,
+                            sender_address=sender,
+                            category=cls.category.value,
+                            confidence=cls.confidence,
+                            evidence_count=sender_counts.get(sender, 0),
+                            source="llm",
+                        )
+            except KeyboardInterrupt:
+                interrupted = True
+                conn.commit()
+                break
+            except Exception as e:
+                for msg in batch:
+                    upsert_message(conn, _message_row(msg, status=MessageStatus.ERROR, classification=None, intended_action=IntendedAction.NOOP, error_text=f"{type(e).__name__}: {e}"))
+                    counts["errors"] += 1
+            conn.commit()
+    except KeyboardInterrupt:
+        interrupted = True
 
     finish_run(conn, run_id=run_id, counts=counts)
     conn.commit()
-    return {"run_id": run_id, "counts": counts, "decisions": [decision_to_dict(d) for d in decisions]}
+    return {"run_id": run_id, "counts": counts, "decisions": [decision_to_dict(d) for d in decisions], "interrupted": interrupted}
 
 
 def decision_to_dict(d: Decision) -> dict[str, Any]:
@@ -258,81 +266,91 @@ def apply_planned_actions(
     if cats and hasattr(provider, "ensure_tag_destinations"):
         provider.ensure_tag_destinations(cats)
 
-    for item in plan:
-        message_id = str(item["message_id"])
-        if message_id in already:
-            counts["skipped"] += 1
-            continue
-        row = conn.execute(
-            "SELECT * FROM messages WHERE provider=? AND account_id=? AND message_id=?",
-            (cfg.provider.type, cfg.provider.account_id, message_id),
-        ).fetchone()
-        if row is None:
-            counts["errors"] += 1
-            continue
-        rowd = dict(row)
-        msg = NormalizedMessage(
-            provider=rowd["provider"],
-            account_id=rowd["account_id"],
-            message_id=rowd["message_id"],
-            thread_id=rowd.get("thread_id"),
-            sender_address=rowd.get("sender_address"),
-            sender_name=rowd.get("sender_name"),
-            subject=rowd.get("subject") or "",
-            date=rowd.get("date"),
-            unread=bool(rowd["unread"]) if rowd.get("unread") is not None else True,
-            starred=bool(rowd["starred"]) if rowd.get("starred") is not None else False,
-            important=None if rowd.get("important") is None else bool(rowd["important"]),
-            folder=rowd.get("folder"),
-            uidvalidity=rowd.get("uidvalidity"),
-        )
-        action = IntendedAction(item.get("intended_action") or rowd.get("intended_action") or IntendedAction.NOOP.value)
-        req = ApplyActionRequest(
-            message=msg,
-            category=str(rowd.get("category") or "Unknown"),
-            intended_action=action,
-            destination_folder=item.get("destination_folder"),
-        )
-        try:
-            result = provider.apply_action(req)
-        except Exception as e:
-            mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, f"{type(e).__name__}: {e}")
-            counts["errors"] += 1
-            conn.commit()
-            continue
+    interrupted = False
+    try:
+        for item in plan:
+            message_id = str(item["message_id"])
+            if message_id in already:
+                counts["skipped"] += 1
+                continue
+            row = conn.execute(
+                "SELECT * FROM messages WHERE provider=? AND account_id=? AND message_id=?",
+                (cfg.provider.type, cfg.provider.account_id, message_id),
+            ).fetchone()
+            if row is None:
+                counts["errors"] += 1
+                continue
+            rowd = dict(row)
+            msg = NormalizedMessage(
+                provider=rowd["provider"],
+                account_id=rowd["account_id"],
+                message_id=rowd["message_id"],
+                thread_id=rowd.get("thread_id"),
+                sender_address=rowd.get("sender_address"),
+                sender_name=rowd.get("sender_name"),
+                subject=rowd.get("subject") or "",
+                date=rowd.get("date"),
+                unread=bool(rowd["unread"]) if rowd.get("unread") is not None else True,
+                starred=bool(rowd["starred"]) if rowd.get("starred") is not None else False,
+                important=None if rowd.get("important") is None else bool(rowd["important"]),
+                folder=rowd.get("folder"),
+                uidvalidity=rowd.get("uidvalidity"),
+            )
+            action = IntendedAction(item.get("intended_action") or rowd.get("intended_action") or IntendedAction.NOOP.value)
+            req = ApplyActionRequest(
+                message=msg,
+                category=str(rowd.get("category") or "Unknown"),
+                intended_action=action,
+                destination_folder=item.get("destination_folder"),
+            )
+            try:
+                result = provider.apply_action(req)
+            except KeyboardInterrupt:
+                interrupted = True
+                break
+            except Exception as e:
+                mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, f"{type(e).__name__}: {e}")
+                counts["errors"] += 1
+                conn.commit()
+                continue
 
-        if not result.ok:
-            mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, result.error or "apply failed")
-            counts["errors"] += 1
-            conn.commit()
-            continue
+            if not result.ok:
+                mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, result.error or "apply failed")
+                counts["errors"] += 1
+                conn.commit()
+                continue
 
-        record_action(
-            conn,
-            run_id=run_id,
-            provider=cfg.provider.type,
-            account_id=cfg.provider.account_id,
-            message_id=message_id,
-            action_type="apply",
-            before_location=result.before_location,
-            after_location=result.after_location,
-            before_tags=result.before_tags,
-            after_tags=result.after_tags,
-            details={
+            details = {
                 "intended_action": action.value,
                 "category": rowd.get("category"),
                 "source_uid": msg.message_id,
                 "source_folder": msg.folder,
                 "uidvalidity": msg.uidvalidity,
-            },
-        )
-        mark_message_applied(conn, cfg.provider.type, cfg.provider.account_id, message_id, after_location=result.after_location, intended_action=action.value)
-        counts["applied"] += 1
-        conn.commit()
+            }
+            if getattr(result, "details", None):
+                details.update(result.details)
+            record_action(
+                conn,
+                run_id=run_id,
+                provider=cfg.provider.type,
+                account_id=cfg.provider.account_id,
+                message_id=message_id,
+                action_type="apply",
+                before_location=result.before_location,
+                after_location=result.after_location,
+                before_tags=result.before_tags,
+                after_tags=result.after_tags,
+                details=details,
+            )
+            mark_message_applied(conn, cfg.provider.type, cfg.provider.account_id, message_id, after_location=result.after_location, intended_action=action.value)
+            counts["applied"] += 1
+            conn.commit()
+    except KeyboardInterrupt:
+        interrupted = True
 
     finish_run(conn, run_id=run_id, counts=counts)
     conn.commit()
-    return {"run_id": run_id, "counts": counts, "resumed": bool(already)}
+    return {"run_id": run_id, "counts": counts, "resumed": bool(already), "interrupted": interrupted}
 
 
 def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:

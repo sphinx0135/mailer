@@ -191,6 +191,24 @@ class IMAPProvider(MailProvider):
             mapping[cat] = folder
         return mapping
 
+    def _resolve_uid_by_message_id(self, folder: str, message_id_header: str) -> tuple[Optional[str], Optional[int]]:
+        conn = self._require_conn()
+        if not message_id_header:
+            return None, self.uidvalidity
+        if self.selected_folder != folder:
+            self._select(folder, readonly=True)
+        # PEEK-only header fetch; do not mark messages as seen.
+        typ, data = conn.uid("SEARCH", None, "HEADER", "Message-ID", message_id_header)
+        if typ != "OK" or not data or not data[0]:
+            return None, self.uidvalidity
+        ids = (data[0] or b"").decode(errors="ignore").split()
+        if not ids:
+            return None, self.uidvalidity
+        # If duplicates exist, refuse to guess.
+        if len(ids) > 1:
+            return None, self.uidvalidity
+        return ids[0], self.uidvalidity
+
     def apply_action(self, request: ApplyActionRequest) -> ApplyActionResult:
         conn = self._require_conn()
         msg = request.message
@@ -205,7 +223,6 @@ class IMAPProvider(MailProvider):
             return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=before_location, before_tags=before_tags, after_tags=before_tags)
 
         dest = request.destination_folder
-        # Prefer MOVE; fallback to COPY + STORE \Deleted + UID EXPUNGE.
         moved = False
         if "MOVE" in self.capabilities:
             typ, _ = conn.uid("MOVE", msg.message_id, f'"{dest}"')
@@ -217,32 +234,60 @@ class IMAPProvider(MailProvider):
             typ, _ = conn.uid("STORE", msg.message_id, "+FLAGS.SILENT", r"(\Deleted)")
             if typ != "OK":
                 return ApplyActionResult(message_id=msg.message_id, ok=False, before_location=before_location, after_location=before_location, error="IMAP delete-flag failed")
-            # UID EXPUNGE if supported; else EXPUNGE (best-effort, scoped risk noted by spec requires UID expunge when possible)
             if "UIDPLUS" in self.capabilities:
                 conn.uid("EXPUNGE", msg.message_id)
             else:
                 conn.expunge()
-        # IMAP UID changes on move/copy; keep folder and preserve original UID in actions_log details.
-        after_location = f"{dest}:unknown"
-        return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=after_location, before_tags=before_tags, after_tags=before_tags)
+
+        # IMAP UID changes on move/copy. Best-effort resolve new UID by Message-ID (PEEK search).
+        msgid_header = (msg.headers or {}).get("Message-ID") or ""
+        new_uid, dest_uidvalidity = self._resolve_uid_by_message_id(dest, msgid_header)
+        after_location = f"{dest}:{new_uid}" if new_uid else f"{dest}:unknown"
+        details = {
+            "source_uid": msg.message_id,
+            "source_folder": folder,
+            "source_uidvalidity": msg.uidvalidity,
+            "dest_folder": dest,
+            "dest_uid": new_uid,
+            "dest_uidvalidity": dest_uidvalidity,
+            "message_id_header": msgid_header,
+        }
+        return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=after_location, before_tags=before_tags, after_tags=before_tags, details=details)
 
     def reverse_action(self, action_log_entry: dict) -> ApplyActionResult:
         conn = self._require_conn()
         message_id = str(action_log_entry.get("message_id") or "")
         before_location = action_log_entry.get("before_location") or ""
         after_location = action_log_entry.get("after_location") or ""
-        # Locations are stored as "folder:uid" (uid may be unknown after move)
-        before_folder = before_location.split(":", 1)[0] if ":" in before_location else self.config.inbox_folder
-        after_folder = after_location.split(":", 1)[0] if ":" in after_location else None
+        details = action_log_entry.get("details_json")
+        if isinstance(details, str):
+            try:
+                import json as _json
+                details = _json.loads(details)
+            except Exception:
+                details = {}
+        if not isinstance(details, dict):
+            details = {}
+
+        before_folder = before_location.split(":", 1)[0] if ":" in before_location else (details.get("source_folder") or self.config.inbox_folder)
+        after_folder = after_location.split(":", 1)[0] if ":" in after_location else (details.get("dest_folder") or None)
         if not after_folder or not message_id:
             return ApplyActionResult(message_id=message_id, ok=False, error="Missing undo location metadata")
-        # Best-effort: select source folder and move message back by UID if same UID; if unknown, cannot safely undo.
-        if self.selected_folder != after_folder:
-            self._select(after_folder, readonly=False)
-        # after_location may contain unknown uid; in that case refuse to guess.
+
         after_uid = after_location.split(":", 1)[1] if ":" in after_location else ""
         if not after_uid or after_uid == "unknown":
+            after_uid = str(details.get("dest_uid") or "")
+        if not after_uid or after_uid == "unknown":
             return ApplyActionResult(message_id=message_id, ok=False, error="Cannot undo IMAP move: resulting UID unknown")
+
+        if self.selected_folder != after_folder:
+            self._select(after_folder, readonly=False)
+
+        # If we know UIDVALIDITY, refuse when it doesn't match (safety).
+        expected_uidvalidity = details.get("dest_uidvalidity")
+        if expected_uidvalidity is not None and self.uidvalidity is not None and str(expected_uidvalidity) != str(self.uidvalidity):
+            return ApplyActionResult(message_id=message_id, ok=False, error="Cannot undo IMAP move: UIDVALIDITY changed")
+
         if "MOVE" in self.capabilities:
             typ, _ = conn.uid("MOVE", after_uid, f'"{before_folder}"')
             ok = typ == "OK"
@@ -259,7 +304,7 @@ class IMAPProvider(MailProvider):
                     conn.expunge()
         if not ok:
             return ApplyActionResult(message_id=message_id, ok=False, before_location=after_location, after_location=after_location, error="IMAP undo move failed")
-        return ApplyActionResult(message_id=message_id, ok=True, before_location=after_location, after_location=f"{before_folder}:unknown")
+        return ApplyActionResult(message_id=message_id, ok=True, before_location=f"{after_folder}:{after_uid}", after_location=f"{before_folder}:unknown", details={"undo_from_uid": after_uid})
 
     def declare_capabilities(self) -> ProviderCapabilities:
         caps = {c.upper() for c in self.capabilities}

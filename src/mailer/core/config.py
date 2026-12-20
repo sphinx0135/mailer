@@ -154,7 +154,9 @@ def save_config(path: Path, cfg: AppConfig) -> None:
     data = config_to_dict(cfg)
     _reject_forbidden_keys(data)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 def default_config_path() -> Path:

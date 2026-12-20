@@ -57,3 +57,24 @@ def test_cli_init_noninteractive_and_apply_confirm_guard(tmp_path):
     assert r.returncode == 0
     r = _run(["--json", "config", "path"], cwd=Path.cwd(), env=env)
     assert r.returncode == 0
+
+def test_cli_classify_skips_already_classified(tmp_path):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path.cwd() / "src")
+    env["APPDATA"] = str(tmp_path / "appdata")
+    env["LOCALAPPDATA"] = str(tmp_path / "localappdata")
+    fixture = Path.cwd() / "tests" / "fixtures" / "sample_messages.json"
+
+    r0 = _run(["--json", "init"], cwd=Path.cwd(), env=env)
+    assert r0.returncode == 0
+
+    r = _run(["--json", "classify", "--input-json", str(fixture), "--llm", "mock"], cwd=Path.cwd(), env=env)
+    assert r.returncode == 0
+    first = json.loads(r.stdout)
+    assert first["counts"]["total"] == 5
+
+    r2 = _run(["--json", "classify", "--input-json", str(fixture), "--llm", "mock"], cwd=Path.cwd(), env=env)
+    assert r2.returncode == 0
+    second = json.loads(r2.stdout)
+    assert second["counts"]["total"] == 0
+    assert second["counts"]["classified"] == 0

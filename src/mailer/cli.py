@@ -53,6 +53,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_classify.add_argument("--llm-model", help="Model name (overrides config.llm.model for this command).")
     p_classify.add_argument("--ollama-path", help="Path to ollama binary for managed mode.")
     p_classify.add_argument("--keep-model-loaded", action="store_true", help="Keep managed Ollama model loaded after run (sets keep_alive).")
+    p_classify.add_argument("--run-id", help="Resume/continue a specific classify run id.")
+    p_classify.add_argument("--reclassify-unknown", action="store_true", help="Reclassify messages previously marked Unknown.")
+    p_classify.add_argument("--reclassify-errors", action="store_true", help="Reclassify messages previously marked error.")
     p_classify.add_argument("--dry-run", action="store_true", help="Dry-run mode (default behavior).")
 
     p_review = sub.add_parser("review", help="Show pending classified actions.", parents=[common])
@@ -103,9 +106,8 @@ def _emit(payload: dict, *, as_json: bool) -> None:
 def _load_or_init_config(path: Path) -> AppConfig:
     if path.exists():
         return load_config(path)
-    cfg = AppConfig()
-    save_config(path, cfg)
-    return cfg
+    # Do not silently create config on arbitrary commands; require init.
+    raise ConfigError(f"Config not found: {path}. Run 'python -m mailer init' first.")
 
 
 def _load_fixture_messages(path: Path, *, provider: str, account_id: str) -> list[NormalizedMessage]:
@@ -244,8 +246,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Config written. Run 'python -m mailer doctor --json' next."}, as_json=args.json)
             return 0
         if args.command == "doctor":
-            cfg = _load_or_init_config(config_path)
+            cfg_error = None
+            try:
+                cfg = load_config(config_path)
+            except Exception as e:
+                cfg = AppConfig()
+                cfg_error = str(e)
             result = run_doctor(cfg)
+            if cfg_error:
+                result["checks"].insert(0, {"name": "config_load", "ok": False, "detail": cfg_error})
+                result["ok"] = False
             if args.json:
                 _emit(result, as_json=True)
             else:
@@ -253,15 +263,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for c in result.get("checks", []):
                     mark = "OK" if c.get("ok") else "FAIL"
                     print(f"- [{mark}] {c.get('name')}: {c.get('detail')}")
+                if not result["ok"]:
+                    print("Hint: run 'python -m mailer init' to create/fix config.")
             return 0 if result["ok"] else 1
 
         if args.command == "classify":
+            import uuid as _uuid
             cfg = _load_or_init_config(config_path)
+            run_id = getattr(args, "run_id", None) or str(_uuid.uuid4())
             if args.input_json:
                 messages = _load_fixture_messages(Path(args.input_json), provider=cfg.provider.type, account_id=cfg.provider.account_id)
                 if args.limit is not None:
                     messages = messages[: args.limit]
-                provider_obj = None
             else:
                 provider_obj = _make_provider(cfg)
                 from .core.contracts import TargetFilter
@@ -274,6 +287,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                         provider_obj.close()
                     except Exception:
                         pass
+            # Resume/idempotency: skip messages already classified unless explicitly requested.
+            conn = connect(default_db_path())
+            init_db(conn)
+            original_total = len(messages)
+            filtered = []
+            skipped_existing = 0
+            for m in messages:
+                row = get_message(conn, cfg.provider.type, cfg.provider.account_id, m.message_id)
+                if row and row.get("status") == "classified":
+                    is_unknown = (row.get("category") or "").lower() == "unknown"
+                    is_error = (row.get("status") or "").lower() == "error"
+                    wants = (args.reclassify_unknown and is_unknown) or (args.reclassify_errors and is_error)
+                    if wants:
+                        filtered.append(m)
+                    else:
+                        skipped_existing += 1
+                else:
+                    # include pending/error/unseen rows when explicitly requested or never classified
+                    if row and row.get("status") == "error" and not args.reclassify_errors:
+                        skipped_existing += 1
+                    else:
+                        filtered.append(m)
+            messages = filtered
+            conn.close()
+            if not args.quiet and not args.json:
+                print(f"Classify: {len(messages)} to process ({skipped_existing} skipped, {original_total} fetched)")
 
             if args.llm_model:
                 cfg.llm.model = args.llm_model
@@ -311,14 +350,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 classifier = _make_classifier(cfg, args.llm)
                 conn = connect(default_db_path())
                 init_db(conn)
-                result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run")
+                result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id)
                 conn.close()
 
-            payload = {"ok": True, "run_id": result["run_id"], "counts": result["counts"]}
+            payload = {"ok": not result.get("interrupted"), "run_id": result["run_id"], "counts": result["counts"] , "skipped_existing": skipped_existing, "fetched": original_total, "interrupted": bool(result.get("interrupted"))}
+            if result.get("interrupted"):
+                payload["resume_command"] = f"python -m mailer classify --run-id {result['run_id']}"
             if runtime_note:
                 payload["local_model"] = runtime_note
             _emit(payload, as_json=args.json)
-            return 0
+            return 130 if result.get("interrupted") else 0
 
         if args.command == "report":
             cfg = _load_or_init_config(config_path)
@@ -467,6 +508,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit({**summary, "message": "No pending actions to apply."}, as_json=args.json)
                 return 0
 
+            if args.run_id:
+                audit_event("apply.resume_requested", details={"run_id": args.run_id, "planned": len(plan)})
+
             confirmed = bool(args.confirm_apply or args.yes)
             if not confirmed:
                 # Interactive confirmation requires typing APPLY.
@@ -502,10 +546,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except Exception:
                     pass
                 conn.close()
-            payload = {"ok": result["counts"]["errors"] == 0, **summary, **result, "undo_command": f"python -m mailer undo {result['run_id']}"}
-            audit_event("apply.result", ok=payload["ok"], details={"run_id": result["run_id"], "counts": result.get("counts", {})})
+            payload = {"ok": result["counts"]["errors"] == 0 and not result.get("interrupted"), **summary, **result, "undo_command": f"python -m mailer undo {result['run_id']}"}
+            if result.get("interrupted"):
+                payload["message"] = f"Interrupted. Resume with: python -m mailer apply --run-id {result['run_id']} --confirm-apply"
+            audit_event("apply.result", ok=payload["ok"], details={"run_id": result["run_id"], "counts": result.get("counts", {}), "interrupted": bool(result.get("interrupted"))})
             _emit(payload, as_json=args.json)
-            return 0 if payload["ok"] else 3
+            if result.get("interrupted"):
+                return 130
+            return 0 if result["counts"]["errors"] == 0 else 3
 
         if args.command == "undo":
             cfg = _load_or_init_config(config_path)
@@ -529,8 +577,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{args.command}: not implemented yet")
         return 2
     except ConfigError as e:
-        _emit({"ok": False, "error": str(e), "config_path": str(config_path)}, as_json=args.json)
+        audit_event("cli.config_error", ok=False, details={"command": getattr(args, 'command', None), "error": str(e)[:200]})
+        _emit({"ok": False, "error": str(e), "config_path": str(config_path)}, as_json=getattr(args, 'json', False))
         return 2
     except KeyboardInterrupt:
-        _emit({"ok": False, "error": "interrupted"}, as_json=args.json)
+        audit_event("cli.interrupted", ok=False, details={"command": getattr(args, 'command', None)})
+        _emit({"ok": False, "error": "interrupted"}, as_json=getattr(args, 'json', False))
         return 130

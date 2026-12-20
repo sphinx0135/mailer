@@ -31,3 +31,32 @@ def test_imap_capabilities_and_uidvalidity():
     assert caps.tagging_mode == "folders"
     msgs = provider.fetch_summaries(["2"])
     assert msgs[0].uidvalidity == 12345
+
+def test_imap_apply_resolves_moved_uid_and_undo():
+    fake = FakeIMAP4()
+    provider = IMAPProvider(
+        IMAPConfig(host="imap.example", username="u", password="p", account_id="acct"),
+        connection_factory=lambda _cfg: fake,
+    )
+    provider.authenticate()
+    msgs = provider.fetch_summaries(["2"])
+    from mailer.core.contracts import ApplyActionRequest
+    from mailer.core.models import IntendedAction
+
+    req = ApplyActionRequest(message=msgs[0], category="Promotions", intended_action=IntendedAction.TAG_AND_ARCHIVE, destination_folder="AI/Promotions")
+    res = provider.apply_action(req)
+    assert res.ok is True
+    assert res.before_location == "INBOX:2"
+    assert res.after_location.startswith("AI/Promotions:")
+    assert res.after_location != "AI/Promotions:unknown"
+    assert res.details["dest_uid"] == res.after_location.split(":",1)[1]
+    assert res.details["message_id_header"] == "<m2@example.com>"
+
+    undo = provider.reverse_action({
+        "message_id": "2",
+        "before_location": res.before_location,
+        "after_location": res.after_location,
+        "details_json": res.details,
+    })
+    assert undo.ok is True
+    assert undo.after_location == "INBOX:unknown"
