@@ -86,6 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_config = sub.add_parser("config", help="Show config path/info.", parents=[common])
     p_config.add_argument("action", nargs="?", choices=["show", "path"], default="show")
 
+    sub.add_parser("version", help="Show version.", parents=[common])
+
     return parser
 
 
@@ -247,12 +249,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "classify":
             cfg = _load_or_init_config(config_path)
-            if not args.input_json:
-                _emit({"ok": False, "error": "Phase 4 classify currently supports --input-json fixture mode only (provider fetch wiring comes next)."}, as_json=args.json)
-                return 2
-            messages = _load_fixture_messages(Path(args.input_json), provider=cfg.provider.type, account_id=cfg.provider.account_id)
-            if args.limit is not None:
-                messages = messages[: args.limit]
+            if args.input_json:
+                messages = _load_fixture_messages(Path(args.input_json), provider=cfg.provider.type, account_id=cfg.provider.account_id)
+                if args.limit is not None:
+                    messages = messages[: args.limit]
+                provider_obj = None
+            else:
+                provider_obj = _make_provider(cfg)
+                from .core.contracts import TargetFilter
+                provider_obj.authenticate()
+                try:
+                    page = provider_obj.list_targets(TargetFilter(mailbox=cfg.provider.inbox_folder, unread_only=True, max_messages=args.limit))
+                    messages = provider_obj.fetch_summaries(page.message_ids)
+                finally:
+                    try:
+                        provider_obj.close()
+                    except Exception:
+                        pass
 
             if args.llm_model:
                 cfg.llm.model = args.llm_model
@@ -331,8 +344,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg = _load_or_init_config(config_path)
             conn = connect(default_db_path())
             init_db(conn)
-            rows = [r for r in list_messages_for_run_view(conn, cfg.provider.type, cfg.provider.account_id, limit=args.limit)
-                    if r.get("status") == "classified" and r.get("intended_action") in {"tag_only", "tag_and_archive"}]
+            from .storage.db import list_pending_actions
+            rows = list_pending_actions(conn, cfg.provider.type, cfg.provider.account_id, limit=args.limit)
             conn.close()
             if args.json:
                 _emit({"ok": True, "messages": rows}, as_json=True)
@@ -408,6 +421,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .core.config import config_to_dict
             redacted = config_to_dict(cfg)
             _emit({"ok": True, "config_path": str(config_path), "config": redacted}, as_json=args.json)
+            return 0
+
+        if args.command == "version":
+            _emit({"ok": True, "version": __version__}, as_json=args.json)
             return 0
 
         if args.command == "apply":

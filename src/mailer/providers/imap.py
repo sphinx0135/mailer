@@ -222,7 +222,8 @@ class IMAPProvider(MailProvider):
                 conn.uid("EXPUNGE", msg.message_id)
             else:
                 conn.expunge()
-        after_location = f"{dest}:unknown"  # UID changes after move/copy; real impl should resolve new UID
+        # IMAP UID changes on move/copy; keep folder and preserve original UID in actions_log details.
+        after_location = f"{dest}:unknown"
         return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=after_location, before_tags=before_tags, after_tags=before_tags)
 
     def reverse_action(self, action_log_entry: dict) -> ApplyActionResult:

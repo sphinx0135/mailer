@@ -318,7 +318,13 @@ def apply_planned_actions(
             after_location=result.after_location,
             before_tags=result.before_tags,
             after_tags=result.after_tags,
-            details={"intended_action": action.value, "category": rowd.get("category")},
+            details={
+                "intended_action": action.value,
+                "category": rowd.get("category"),
+                "source_uid": msg.message_id,
+                "source_folder": msg.folder,
+                "uidvalidity": msg.uidvalidity,
+            },
         )
         mark_message_applied(conn, cfg.provider.type, cfg.provider.account_id, message_id, after_location=result.after_location, intended_action=action.value)
         counts["applied"] += 1
