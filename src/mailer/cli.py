@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Sequence
@@ -9,21 +10,27 @@ from typing import Sequence
 from . import __version__
 from .core.config import AppConfig, ConfigError, default_config_path, load_config, save_config
 from .core.doctor import run_doctor
-from .core.engine import classify_messages
+from .core.engine import apply_planned_actions, classify_messages, plan_apply, undo_run
 from .core.models import NormalizedMessage
 from .llm.mock import MockClassifier
 from .llm.openai_compatible import OpenAICompatibleClassifier
 from .runtime.ollama import OllamaConfig, OllamaRuntime, cleanup_stale_lockfiles
+from .providers.imap import IMAPConfig, IMAPProvider
+from .core.secrets import get_secret
 from .storage.db import connect, default_db_path, get_message, init_db, list_messages_for_run_view
+
+
+def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--plain", action="store_true", default=argparse.SUPPRESS, help="Plain text output (no color/animation).")
+    parser.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS, help="Disable color output.")
+    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit machine-readable JSON where supported.")
+    parser.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS, help="Reduce non-essential output.")
+    parser.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Increase diagnostic output.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--plain", action="store_true", help="Plain text output (no color/animation).")
-    common.add_argument("--no-color", action="store_true", help="Disable color output.")
-    common.add_argument("--json", action="store_true", help="Emit machine-readable JSON where supported.")
-    common.add_argument("--quiet", action="store_true", help="Reduce non-essential output.")
-    common.add_argument("--verbose", action="store_true", help="Increase diagnostic output.")
+    _add_common_args(common)
 
     parser = argparse.ArgumentParser(
         prog="mailer",
@@ -33,7 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("init", help="Run setup wizard (not implemented yet).", parents=[common])
+    p_init = sub.add_parser("init", help="Run setup wizard.", parents=[common])
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing config with defaults in non-interactive mode.")
     sub.add_parser("doctor", help="Run diagnostics.", parents=[common])
 
     p_classify = sub.add_parser("classify", help="Classify messages (dry-run by default).", parents=[common])
@@ -49,12 +57,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_review = sub.add_parser("review", help="Show pending classified actions.", parents=[common])
     p_review.add_argument("--limit", type=int, default=50)
 
-    sub.add_parser("apply", help="Apply approved actions (not implemented yet).", parents=[common])
+    p_apply = sub.add_parser("apply", help="Apply approved actions (requires confirmation).", parents=[common])
+    p_apply.add_argument("--limit", type=int, default=None)
+    p_apply.add_argument("--confirm-apply", action="store_true", help="Required non-interactive confirmation to mutate mailbox.")
+    p_apply.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)
+    p_apply.add_argument("--run-id", help="Resume a specific apply run id.")
 
     p_report = sub.add_parser("report", help="Show latest run/message summary.", parents=[common])
     p_report.add_argument("--limit", type=int, default=50)
 
-    sub.add_parser("undo", help="Undo a previous apply run (not implemented yet).", parents=[common])
+    p_undo = sub.add_parser("undo", help="Undo a previous apply run.", parents=[common])
+    p_undo.add_argument("run_id", help="Run id returned by apply")
 
     p_explain = sub.add_parser("explain", help="Explain a message classification.", parents=[common])
     p_explain.add_argument("message_id")
@@ -90,6 +103,24 @@ def _load_fixture_messages(path: Path, *, provider: str, account_id: str) -> lis
     return out
 
 
+
+def _make_provider(cfg: AppConfig):
+    if cfg.provider.type == "imap":
+        secret = get_secret(account_id=cfg.provider.account_id, username=cfg.provider.username)
+        return IMAPProvider(
+            IMAPConfig(
+                host=cfg.provider.host,
+                port=cfg.provider.port,
+                security=cfg.provider.security,
+                username=cfg.provider.username,
+                password=secret.value,
+                inbox_folder=cfg.provider.inbox_folder,
+                archive_folder=cfg.provider.archive_folder,
+                account_id=cfg.provider.account_id,
+            )
+        )
+    raise ConfigError(f"Provider not implemented: {cfg.provider.type}")
+
 def _make_classifier(cfg: AppConfig, name: str):
     if name == "mock":
         return MockClassifier(model=cfg.llm.model or "mock-model")
@@ -119,7 +150,22 @@ class _ManagedRuntimeSession:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    raw = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(argv)
+    # Support both `mailer --json cmd` and `mailer cmd --json` regardless of argparse parent/subparser precedence.
+    if "--json" in raw:
+        args.json = True
+    if "--plain" in raw:
+        args.plain = True
+    if "--no-color" in raw:
+        args.no_color = True
+    if "--quiet" in raw:
+        args.quiet = True
+    if "--verbose" in raw:
+        args.verbose = True
+    for _k in ("plain", "no_color", "json", "quiet", "verbose"):
+        if not hasattr(args, _k):
+            setattr(args, _k, False)
 
     if not args.command:
         parser.print_help()
@@ -128,8 +174,56 @@ def main(argv: Sequence[str] | None = None) -> int:
     config_path = default_config_path()
     try:
         if args.command == "init":
-            cfg = _load_or_init_config(config_path)
-            _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Wizard not implemented yet; wrote default config if missing."}, as_json=args.json)
+            if config_path.exists():
+                cfg = load_config(config_path)
+                force = bool(getattr(args, "force", False))
+                if args.json or (not sys.stdin.isatty()):
+                    if force:
+                        cfg = AppConfig()
+                        save_config(config_path, cfg)
+                        _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Default config overwritten (--force)."}, as_json=args.json)
+                        return 0
+                    _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Config already exists; wizard skipped in non-interactive mode."}, as_json=args.json)
+                    return 0
+                print("mailer init")
+                print("This tool classifies email and can propose/apply organization actions. It never deletes or sends mail.")
+                print(f"Config exists: {config_path}")
+                print("Press Enter to keep existing config, or type RESET to overwrite with defaults:")
+                ans = input().strip().upper()
+                if ans != "RESET":
+                    _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Kept existing config."}, as_json=args.json)
+                    return 0
+
+            cfg = AppConfig()
+            if args.json or (not sys.stdin.isatty()):
+                save_config(config_path, cfg)
+                _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Default config written (non-interactive). Run 'python -m mailer doctor --json' next."}, as_json=args.json)
+                return 0
+
+            print("mailer init")
+            print("This tool classifies email and can propose/apply organization actions. It never deletes or sends mail.")
+            provider = input("Provider [imap]: ").strip().lower() or "imap"
+            if provider not in {"imap"}:
+                print("Only IMAP is implemented in this phase; using imap.")
+                provider = "imap"
+            cfg.provider.type = provider
+            cfg.provider.account_id = input("Account id [default]: ").strip() or "default"
+            cfg.provider.host = input("IMAP host (e.g. imap.gmail.com): ").strip()
+            cfg.provider.username = input("IMAP username/email: ").strip()
+            cfg.provider.inbox_folder = input("Inbox folder [INBOX]: ").strip() or "INBOX"
+            cfg.provider.archive_folder = input("Archive folder [Archive]: ").strip() or "Archive"
+            llm = input("LLM backend [mock/openai_compatible/ollama_external] (mock): ").strip() or "mock"
+            if llm in {"mock", "openai_compatible", "ollama_external"}:
+                cfg.llm.provider = "openai_compatible" if llm == "openai_compatible" else ("ollama_external" if llm == "ollama_external" else "openai_compatible")
+            model = input("Model (blank for default/mock): ").strip()
+            if model:
+                cfg.llm.model = model
+            base = input("LLM base URL [http://localhost:11434/v1]: ").strip()
+            if base:
+                cfg.llm.base_url = base
+            print("Note: secrets are not stored in config. Set env mailer_IMAP_PASSWORD or use OS keyring service 'mailer'.")
+            save_config(config_path, cfg)
+            _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Config written. Run 'python -m mailer doctor --json' next."}, as_json=args.json)
             return 0
         if args.command == "doctor":
             cfg = _load_or_init_config(config_path)
@@ -191,11 +285,40 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit(payload, as_json=args.json)
             return 0
 
-        if args.command in {"report", "review"}:
+        if args.command == "report":
             cfg = _load_or_init_config(config_path)
             conn = connect(default_db_path())
             init_db(conn)
             rows = list_messages_for_run_view(conn, cfg.provider.type, cfg.provider.account_id, limit=args.limit)
+            conn.close()
+            by_cat: dict[str, int] = {}
+            for r in rows:
+                cat = r.get("category") or "Unclassified"
+                by_cat[cat] = by_cat.get(cat, 0) + 1
+            summary = {
+                "ok": True,
+                "account": f"{cfg.provider.type}:{cfg.provider.account_id}",
+                "total": len(rows),
+                "by_category": dict(sorted(by_cat.items())),
+                "messages": rows,
+            }
+            if args.json:
+                _emit(summary, as_json=True)
+            else:
+                print(f"Account: {summary['account']}")
+                print(f"Messages: {summary['total']}")
+                for k, v in summary["by_category"].items():
+                    print(f"  {k}: {v}")
+                for r in rows[:10]:
+                    print(f"- {r['message_id']}\t{r.get('category')}\t{r.get('intended_action')}\t{(r.get('subject') or '')[:60]}")
+            return 0
+
+        if args.command == "review":
+            cfg = _load_or_init_config(config_path)
+            conn = connect(default_db_path())
+            init_db(conn)
+            rows = [r for r in list_messages_for_run_view(conn, cfg.provider.type, cfg.provider.account_id, limit=args.limit)
+                    if r.get("status") == "classified" and r.get("intended_action") in {"tag_only", "tag_and_archive"}]
             conn.close()
             if args.json:
                 _emit({"ok": True, "messages": rows}, as_json=True)
@@ -203,7 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for r in rows:
                     print(f"{r['message_id']}\t{r.get('category')}\t{r.get('confidence')}\t{r.get('intended_action')}\t{(r.get('subject') or '')[:60]}")
                 if not rows:
-                    print("No messages found.")
+                    print("No pending actions.")
             return 0
 
         if args.command == "explain":
@@ -217,6 +340,78 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 1
             _emit({"ok": True, "message": row}, as_json=args.json)
             return 0
+
+        if args.command == "apply":
+            cfg = _load_or_init_config(config_path)
+            conn = connect(default_db_path())
+            init_db(conn)
+            plan = plan_apply(conn, cfg=cfg, limit=args.limit)
+            by_action: dict[str, int] = {}
+            for p in plan:
+                by_action[p["intended_action"]] = by_action.get(p["intended_action"], 0) + 1
+            summary = {
+                "ok": True,
+                "dry_run": False,
+                "account": f"{cfg.provider.type}:{cfg.provider.account_id}",
+                "tagging_mode": "folders",
+                "planned": len(plan),
+                "by_action": by_action,
+            }
+            if not plan:
+                conn.close()
+                _emit({**summary, "message": "No pending actions to apply."}, as_json=args.json)
+                return 0
+
+            confirmed = bool(args.confirm_apply or args.yes)
+            if not confirmed:
+                # Interactive confirmation requires typing APPLY.
+                if args.json or (not sys.stdin.isatty()):
+                    conn.close()
+                    _emit({**summary, "ok": False, "error": "Refusing to apply without confirmation. Re-run with --confirm-apply after reviewing the plan."}, as_json=args.json)
+                    return 2
+                print("Apply confirmation")
+                print(f"Account: {summary['account']}")
+                print(f"Tagging mode: {summary['tagging_mode']}")
+                print(f"Planned actions: {summary['planned']}")
+                for k, v in by_action.items():
+                    print(f"  {k}: {v}")
+                print("Type APPLY to continue:")
+                answer = input().strip()
+                if answer != "APPLY":
+                    conn.close()
+                    _emit({"ok": False, "error": "Apply cancelled."}, as_json=args.json)
+                    return 1
+
+            provider = _make_provider(cfg)
+            try:
+                provider.authenticate()
+                result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, run_id=args.run_id)
+            finally:
+                try:
+                    provider.close()
+                except Exception:
+                    pass
+                conn.close()
+            payload = {"ok": result["counts"]["errors"] == 0, **summary, **result, "undo_command": f"python -m mailer undo {result['run_id']}"}
+            _emit(payload, as_json=args.json)
+            return 0 if payload["ok"] else 3
+
+        if args.command == "undo":
+            cfg = _load_or_init_config(config_path)
+            provider = _make_provider(cfg)
+            conn = connect(default_db_path())
+            init_db(conn)
+            try:
+                provider.authenticate()
+                result = undo_run(conn=conn, cfg=cfg, provider=provider, run_id=args.run_id)
+            finally:
+                try:
+                    provider.close()
+                except Exception:
+                    pass
+                conn.close()
+            _emit({"ok": result["counts"]["errors"] == 0, **result}, as_json=args.json)
+            return 0 if result["counts"]["errors"] == 0 else 3
 
         print(f"{args.command}: not implemented yet")
         return 2

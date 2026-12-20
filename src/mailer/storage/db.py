@@ -285,3 +285,55 @@ def upsert_sender_rule(
         """,
         (provider, account_id, sender_address.lower(), category, confidence, evidence_count, source, now, now),
     )
+
+
+def list_pending_actions(conn: sqlite3.Connection, provider: str, account_id: str, *, limit: Optional[int] = None) -> list[dict[str, Any]]:
+    sql = """
+        SELECT * FROM messages
+        WHERE provider=? AND account_id=? AND status='classified' AND intended_action IN ('tag_only','tag_and_archive')
+        ORDER BY updated_at DESC
+    """
+    params: list[Any] = [provider, account_id]
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_message_applied(conn: sqlite3.Connection, provider: str, account_id: str, message_id: str, *, after_location: Optional[str], intended_action: str) -> None:
+    conn.execute(
+        """
+        UPDATE messages SET status='applied', current_location=COALESCE(?, current_location), intended_action=?, updated_at=?
+        WHERE provider=? AND account_id=? AND message_id=?
+        """,
+        (after_location, intended_action, utc_now_iso(), provider, account_id, message_id),
+    )
+
+
+def mark_message_error(conn: sqlite3.Connection, provider: str, account_id: str, message_id: str, error_text: str) -> None:
+    conn.execute(
+        """
+        UPDATE messages SET status='error', error_text=?, updated_at=?
+        WHERE provider=? AND account_id=? AND message_id=?
+        """,
+        (error_text, utc_now_iso(), provider, account_id, message_id),
+    )
+
+
+def get_run(conn: sqlite3.Connection, run_id: str) -> Optional[dict[str, Any]]:
+    row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_actions_for_run(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM actions_log WHERE run_id=? ORDER BY id DESC", (run_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_latest_run(conn: sqlite3.Connection, provider: str, account_id: str) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM runs WHERE provider=? AND account_id=? ORDER BY started_at DESC LIMIT 1",
+        (provider, account_id),
+    ).fetchone()
+    return dict(row) if row else None

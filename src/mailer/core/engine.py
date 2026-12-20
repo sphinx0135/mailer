@@ -8,6 +8,7 @@ from ..llm.base import Classifier
 from ..storage.db import finish_run, get_sender_rule, start_run, upsert_message, upsert_sender_rule
 from .config import AppConfig, config_to_dict
 from .models import (
+    utc_now_iso,
     Category,
     Classification,
     Decision,
@@ -211,3 +212,146 @@ def decision_to_dict(d: Decision) -> dict[str, Any]:
         "intended_action": d.intended_action.value,
         "reason": d.classification.reason,
     }
+
+
+def plan_apply(conn, *, cfg: AppConfig, limit: Optional[int] = None) -> list[dict[str, Any]]:
+    from ..storage.db import list_pending_actions
+
+    rows = list_pending_actions(conn, cfg.provider.type, cfg.provider.account_id, limit=limit)
+    plan = []
+    for row in rows:
+        action = row.get("intended_action") or IntendedAction.NOOP.value
+        dest = None
+        if action == IntendedAction.TAG_AND_ARCHIVE.value and row.get("category"):
+            dest = f"AI/{row['category']}"
+        plan.append({
+            "message_id": row["message_id"],
+            "category": row.get("category"),
+            "intended_action": action,
+            "destination_folder": dest,
+            "current_location": row.get("current_location") or (f"{row.get('folder')}:{row.get('message_id')}" if row.get("folder") else None),
+            "subject": row.get("subject"),
+        })
+    return plan
+
+
+def apply_planned_actions(
+    *,
+    conn,
+    cfg: AppConfig,
+    provider,
+    plan: list[dict[str, Any]],
+    run_id: Optional[str] = None,
+    mode: str = "apply",
+) -> dict[str, Any]:
+    from ..storage.db import finish_run, get_run, list_actions_for_run, mark_message_applied, mark_message_error, record_action, start_run
+    from ..core.contracts import ApplyActionRequest
+
+    run_id = run_id or str(uuid.uuid4())
+    if get_run(conn, run_id) is None:
+        start_run(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, mode=mode, config_snapshot=config_to_dict(cfg))
+
+    already = {a["message_id"] for a in list_actions_for_run(conn, run_id) if a.get("action_type") == "apply"}
+    counts = {"planned": len(plan), "applied": 0, "skipped": 0, "errors": 0}
+    # Folder fallback: ensure destinations exist before mutating.
+    cats = sorted({p["category"] for p in plan if p.get("destination_folder") and p.get("category")})
+    if cats and hasattr(provider, "ensure_tag_destinations"):
+        provider.ensure_tag_destinations(cats)
+
+    for item in plan:
+        message_id = str(item["message_id"])
+        if message_id in already:
+            counts["skipped"] += 1
+            continue
+        row = conn.execute(
+            "SELECT * FROM messages WHERE provider=? AND account_id=? AND message_id=?",
+            (cfg.provider.type, cfg.provider.account_id, message_id),
+        ).fetchone()
+        if row is None:
+            counts["errors"] += 1
+            continue
+        rowd = dict(row)
+        msg = NormalizedMessage(
+            provider=rowd["provider"],
+            account_id=rowd["account_id"],
+            message_id=rowd["message_id"],
+            thread_id=rowd.get("thread_id"),
+            sender_address=rowd.get("sender_address"),
+            sender_name=rowd.get("sender_name"),
+            subject=rowd.get("subject") or "",
+            date=rowd.get("date"),
+            unread=bool(rowd["unread"]) if rowd.get("unread") is not None else True,
+            starred=bool(rowd["starred"]) if rowd.get("starred") is not None else False,
+            important=None if rowd.get("important") is None else bool(rowd["important"]),
+            folder=rowd.get("folder"),
+            uidvalidity=rowd.get("uidvalidity"),
+        )
+        action = IntendedAction(item.get("intended_action") or rowd.get("intended_action") or IntendedAction.NOOP.value)
+        req = ApplyActionRequest(
+            message=msg,
+            category=str(rowd.get("category") or "Unknown"),
+            intended_action=action,
+            destination_folder=item.get("destination_folder"),
+        )
+        try:
+            result = provider.apply_action(req)
+        except Exception as e:
+            mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, f"{type(e).__name__}: {e}")
+            counts["errors"] += 1
+            conn.commit()
+            continue
+
+        if not result.ok:
+            mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, result.error or "apply failed")
+            counts["errors"] += 1
+            conn.commit()
+            continue
+
+        record_action(
+            conn,
+            run_id=run_id,
+            provider=cfg.provider.type,
+            account_id=cfg.provider.account_id,
+            message_id=message_id,
+            action_type="apply",
+            before_location=result.before_location,
+            after_location=result.after_location,
+            before_tags=result.before_tags,
+            after_tags=result.after_tags,
+            details={"intended_action": action.value, "category": rowd.get("category")},
+        )
+        mark_message_applied(conn, cfg.provider.type, cfg.provider.account_id, message_id, after_location=result.after_location, intended_action=action.value)
+        counts["applied"] += 1
+        conn.commit()
+
+    finish_run(conn, run_id=run_id, counts=counts)
+    conn.commit()
+    return {"run_id": run_id, "counts": counts, "resumed": bool(already)}
+
+
+def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:
+    from ..storage.db import finish_run, list_actions_for_run, start_run
+
+    actions = list_actions_for_run(conn, run_id)
+    to_undo = [a for a in actions if a.get("action_type") == "apply"]
+    undo_run_id = str(uuid.uuid4())
+    start_run(conn, run_id=undo_run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, mode="undo", config_snapshot=config_to_dict(cfg))
+    counts = {"selected": len(to_undo), "undone": 0, "errors": 0}
+    for action in reversed(to_undo):  # reverse chronological for safety
+        try:
+            result = provider.reverse_action(action)
+        except Exception as e:
+            counts["errors"] += 1
+            continue
+        if result.ok:
+            conn.execute(
+                "UPDATE messages SET status='classified', intended_action='noop', current_location=COALESCE(?, current_location), updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
+                (result.after_location or action.get("before_location"), utc_now_iso(), cfg.provider.type, cfg.provider.account_id, str(action.get("message_id"))),
+            )
+            counts["undone"] += 1
+        else:
+            counts["errors"] += 1
+        conn.commit()
+    finish_run(conn, run_id=undo_run_id, counts=counts)
+    conn.commit()
+    return {"run_id": undo_run_id, "target_run_id": run_id, "counts": counts}
