@@ -22,6 +22,11 @@ def run_doctor(cfg: AppConfig) -> dict[str, Any]:
     checks.append(DoctorCheck("config_path", True, str(default_config_path())))
     checks.append(DoctorCheck("db_path", True, str(default_db_path())))
     checks.append(DoctorCheck("provider", True, cfg.provider.type))
+    if cfg.provider.type == "imap":
+        if not cfg.provider.host:
+            checks.append(DoctorCheck("imap_host", False, "provider.host is required for IMAP"))
+        if not cfg.provider.username:
+            checks.append(DoctorCheck("imap_username", False, "provider.username is required for IMAP"))
 
     try:
         ollama = OllamaRuntime().detect()

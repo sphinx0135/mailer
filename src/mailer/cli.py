@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Sequence
 
 from . import __version__
-from .core.config import AppConfig, ConfigError, default_config_path, load_config, save_config
+from .core.config import AppConfig, ConfigError, config_to_dict, default_config_path, load_config, save_config
+from .core.audit import audit_event
 from .core.doctor import run_doctor
 from .core.engine import apply_planned_actions, classify_messages, plan_apply, undo_run
 from .core.models import NormalizedMessage
@@ -239,6 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cfg.llm.base_url = base
             print("Note: secrets are not stored in config. Set env mailer_IMAP_PASSWORD or use OS keyring service 'mailer'.")
             save_config(config_path, cfg)
+            audit_event("init.config_written", ok=True, details={"provider": cfg.provider.type})
             _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Config written. Run 'python -m mailer doctor --json' next."}, as_json=args.json)
             return 0
         if args.command == "doctor":
@@ -325,14 +327,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             rows = list_messages_for_run_view(conn, cfg.provider.type, cfg.provider.account_id, limit=args.limit)
             conn.close()
             by_cat: dict[str, int] = {}
+            by_action: dict[str, int] = {}
             for r in rows:
                 cat = r.get("category") or "Unclassified"
                 by_cat[cat] = by_cat.get(cat, 0) + 1
+                act = r.get("intended_action") or "none"
+                by_action[act] = by_action.get(act, 0) + 1
             summary = {
                 "ok": True,
                 "account": f"{cfg.provider.type}:{cfg.provider.account_id}",
                 "total": len(rows),
                 "by_category": dict(sorted(by_cat.items())),
+                "by_action": dict(sorted(by_action.items())),
                 "messages": rows,
             }
             if args.json:
@@ -341,7 +347,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Account: {summary['account']}")
                 print(f"Messages: {summary['total']}")
                 for k, v in summary["by_category"].items():
-                    print(f"  {k}: {v}")
+                    print(f"  category.{k}: {v}")
+                for k, v in summary["by_action"].items():
+                    print(f"  action.{k}: {v}")
                 for r in rows[:10]:
                     print(f"- {r['message_id']}\t{r.get('category')}\t{r.get('intended_action')}\t{(r.get('subject') or '')[:60]}")
             return 0
@@ -424,7 +432,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             if getattr(args, "action", "show") == "path":
                 _emit({"ok": True, "config_path": str(config_path)}, as_json=args.json)
                 return 0
-            from .core.config import config_to_dict
             redacted = config_to_dict(cfg)
             _emit({"ok": True, "config_path": str(config_path), "config": redacted}, as_json=args.json)
             return 0
@@ -438,6 +445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             conn = connect(default_db_path())
             init_db(conn)
             plan = plan_apply(conn, cfg=cfg, limit=args.limit)
+            audit_event("apply.plan", details={"account": f"{cfg.provider.type}:{cfg.provider.account_id}", "planned": len(plan)})
             by_action: dict[str, int] = {}
             by_category: dict[str, int] = {}
             for p in plan:
@@ -495,6 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     pass
                 conn.close()
             payload = {"ok": result["counts"]["errors"] == 0, **summary, **result, "undo_command": f"python -m mailer undo {result['run_id']}"}
+            audit_event("apply.result", ok=payload["ok"], details={"run_id": result["run_id"], "counts": result.get("counts", {})})
             _emit(payload, as_json=args.json)
             return 0 if payload["ok"] else 3
 
@@ -512,8 +521,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except Exception:
                     pass
                 conn.close()
-            _emit({"ok": result["counts"]["errors"] == 0, **result}, as_json=args.json)
-            return 0 if result["counts"]["errors"] == 0 else 3
+            ok = result["counts"]["errors"] == 0
+            audit_event("undo.result", ok=ok, details={"run_id": result.get("run_id"), "target_run_id": result.get("target_run_id"), "counts": result.get("counts", {})})
+            _emit({"ok": ok, **result}, as_json=args.json)
+            return 0 if ok else 3
 
         print(f"{args.command}: not implemented yet")
         return 2
