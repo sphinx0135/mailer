@@ -65,3 +65,6 @@ opencode.json
 #Graphify
 graphify-out/
 semantic_extract.py
+
+handoff.md
+inboxtriage-spec.md

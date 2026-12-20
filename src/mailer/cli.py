@@ -244,7 +244,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "doctor":
             cfg = _load_or_init_config(config_path)
             result = run_doctor(cfg)
-            _emit(result, as_json=args.json)
+            if args.json:
+                _emit(result, as_json=True)
+            else:
+                print(f"Doctor: {'ok' if result['ok'] else 'issues found'}")
+                for c in result.get("checks", []):
+                    mark = "OK" if c.get("ok") else "FAIL"
+                    print(f"- [{mark}] {c.get('name')}: {c.get('detail')}")
             return 0 if result["ok"] else 1
 
         if args.command == "classify":
@@ -433,8 +439,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             init_db(conn)
             plan = plan_apply(conn, cfg=cfg, limit=args.limit)
             by_action: dict[str, int] = {}
+            by_category: dict[str, int] = {}
             for p in plan:
                 by_action[p["intended_action"]] = by_action.get(p["intended_action"], 0) + 1
+                cat = p.get("category") or "Unknown"
+                by_category[cat] = by_category.get(cat, 0) + 1
             summary = {
                 "ok": True,
                 "dry_run": False,
@@ -442,6 +451,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "tagging_mode": "folders",
                 "planned": len(plan),
                 "by_action": by_action,
+                "by_category": by_category,
+                "sample": [{"message_id": p.get("message_id"), "category": p.get("category"), "subject": p.get("subject")} for p in plan[:10]],
             }
             if not plan:
                 conn.close()
@@ -460,7 +471,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Tagging mode: {summary['tagging_mode']}")
                 print(f"Planned actions: {summary['planned']}")
                 for k, v in by_action.items():
-                    print(f"  {k}: {v}")
+                    print(f"  action.{k}: {v}")
+                for k, v in by_category.items():
+                    print(f"  category.{k}: {v}")
+                print("Sample:")
+                for item in summary["sample"][:5]:
+                    print(f"  - {item['message_id']}\t{item.get('category')}\t{(item.get('subject') or '')[:60]}")
                 print("Type APPLY to continue:")
                 answer = input().strip()
                 if answer != "APPLY":
