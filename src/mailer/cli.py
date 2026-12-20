@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Sequence
 
@@ -12,6 +13,7 @@ from .core.engine import classify_messages
 from .core.models import NormalizedMessage
 from .llm.mock import MockClassifier
 from .llm.openai_compatible import OpenAICompatibleClassifier
+from .runtime.ollama import OllamaConfig, OllamaRuntime, cleanup_stale_lockfiles
 from .storage.db import connect, default_db_path, get_message, init_db, list_messages_for_run_view
 
 
@@ -38,6 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_classify.add_argument("--limit", type=int, default=None, help="Max messages to process.")
     p_classify.add_argument("--input-json", help="Classify from a JSON fixture file (no mail provider calls).")
     p_classify.add_argument("--llm", choices=["mock", "openai_compatible", "ollama_external"], default="mock", help="Classifier backend.")
+    p_classify.add_argument("--use-local-model", action="store_true", help="Start a session-scoped managed Ollama instance (stops on exit).")
+    p_classify.add_argument("--llm-model", help="Model name (overrides config.llm.model for this command).")
+    p_classify.add_argument("--ollama-path", help="Path to ollama binary for managed mode.")
+    p_classify.add_argument("--keep-model-loaded", action="store_true", help="Keep managed Ollama model loaded after run (sets keep_alive).")
     p_classify.add_argument("--dry-run", action="store_true", help="Dry-run mode (default behavior).")
 
     p_review = sub.add_parser("review", help="Show pending classified actions.", parents=[common])
@@ -94,6 +100,23 @@ def _make_classifier(cfg: AppConfig, name: str):
     raise ConfigError(f"Unsupported classifier: {name}")
 
 
+class _ManagedRuntimeSession:
+    def __init__(self, runtime: OllamaRuntime, *, model: str):
+        self.runtime = runtime
+        self.model = model
+        self.status = None
+
+    def __enter__(self):
+        self.status = self.runtime.start_session(model=self.model)
+        return self.status
+
+    def __exit__(self, exc_type, exc, tb):
+        # Decision 1A: stop managed instance on command exit. Never touch external.
+        if self.status and self.status.managed:
+            self.runtime.stop_session()
+        return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -122,12 +145,50 @@ def main(argv: Sequence[str] | None = None) -> int:
             messages = _load_fixture_messages(Path(args.input_json), provider=cfg.provider.type, account_id=cfg.provider.account_id)
             if args.limit is not None:
                 messages = messages[: args.limit]
-            classifier = _make_classifier(cfg, args.llm)
-            conn = connect(default_db_path())
-            init_db(conn)
-            result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run")
-            conn.close()
-            _emit({"ok": True, "run_id": result["run_id"], "counts": result["counts"]}, as_json=args.json)
+
+            if args.llm_model:
+                cfg.llm.model = args.llm_model
+
+            runtime_ctx = nullcontext(None)
+            runtime_note = None
+            if args.use_local_model:
+                cleanup_stale_lockfiles()
+                model = cfg.llm.model or "llama3.2"
+                runtime = OllamaRuntime(
+                    OllamaConfig(
+                        ollama_path=args.ollama_path or "",
+                        keep_alive="-1" if args.keep_model_loaded else "5m",
+                    )
+                )
+                fits, mem_note = runtime.estimate_memory_fit(model)
+                if not fits:
+                    print(mem_note)
+                    if not args.json:
+                        print("Continuing anyway (decision 3A: warn only).")
+                if not cfg.llm.model:
+                    cfg.llm.model = model
+                runtime_ctx = _ManagedRuntimeSession(runtime, model=model)
+
+            with runtime_ctx as runtime_status:
+                if runtime_status is not None:
+                    cfg.llm.base_url = (runtime_status.endpoint or cfg.llm.base_url).rstrip("/") + "/v1"
+                    if args.llm in {"mock"}:
+                        # allow explicit managed-mode smoke usage with mock classifier
+                        pass
+                    elif args.llm in {"openai_compatible", "ollama_external"}:
+                        cfg.llm.provider = "ollama_managed" if runtime_status.managed else "ollama_external"
+                    runtime_note = runtime_status.detail
+
+                classifier = _make_classifier(cfg, args.llm)
+                conn = connect(default_db_path())
+                init_db(conn)
+                result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run")
+                conn.close()
+
+            payload = {"ok": True, "run_id": result["run_id"], "counts": result["counts"]}
+            if runtime_note:
+                payload["local_model"] = runtime_note
+            _emit(payload, as_json=args.json)
             return 0
 
         if args.command in {"report", "review"}:

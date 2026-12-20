@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
 from ..providers.imap import IMAPConfig, IMAPProvider
+from ..runtime.ollama import OllamaRuntime
 from ..storage.db import default_db_path
 from .config import AppConfig, default_config_path
 from .secrets import SecretError, get_secret
@@ -21,6 +22,14 @@ def run_doctor(cfg: AppConfig) -> dict[str, Any]:
     checks.append(DoctorCheck("config_path", True, str(default_config_path())))
     checks.append(DoctorCheck("db_path", True, str(default_db_path())))
     checks.append(DoctorCheck("provider", True, cfg.provider.type))
+
+    try:
+        ollama = OllamaRuntime().detect()
+        # Optional feature: missing Ollama is informational, not a failure.
+        ok = True
+        checks.append(DoctorCheck("ollama", ok, ollama.detail))
+    except Exception as e:
+        checks.append(DoctorCheck("ollama", False, f"{type(e).__name__}: {e}"))
 
     caps: Optional[dict[str, Any]] = None
     if cfg.provider.type == "imap":

@@ -95,10 +95,11 @@ Spec defaults already aligned: IMAP first (then Gmail, Graph), folder fallback a
 - Phase 1 complete: scaffold, CLI smoke test, `.gitignore`, `handoff.md`.
 - Phase 2 complete: core models/contracts/config validation, SQLite schema/init, runtime/LLM interfaces, baseline tests passing.
 - Phase 3 complete (baseline): IMAP adapter (PEEK fetch/UIDVALIDITY/capability capture/MOVE fallback scaffold), secret resolution (env/keyring), `doctor`/`init` CLI wiring, fake IMAP tests.
-- Rename applied: package/CLI/imports use `mailer` (`src/mailer`, `python -m mailer`); spec file remains `inboxtriage-spec.md`.
-- Verification: `$env:PYTHONPATH="src"; python -m pytest -q` passes (9 tests). Temp/cache cleaned.
+- Phase 4 baseline present: classify/report/explain fixture-mode flow, mock/OpenAI-compatible classifiers, safety overrides, sender cache/idempotency basics, tests.
+- Phase 5 baseline implemented: `LocalModelRuntime` + Ollama runtime (ephemeral localhost port, lockfile/start-time identity, stale-lock cleanup, stop-on-exit session), CLI `--use-local-model/--llm-model/--ollama-path/--keep-model-loaded`, memory-fit warning (warn-only), external Ollama treated as read-only.
+- Verification: `$env:PYTHONPATH="src"; python -m pytest -q` passes (22 tests). Temp/cache cleaned.
 
 ## Next Actions
-1. Commit current Phase 3 + rename-alignment state (recommended message below).
-2. Start Phase 4 (classification pipeline + LLM adapters + classify/report/explain/review).
+1. Commit Phase 5 baseline (recommended message below).
+2. Start Phase 6 (init wizard UX, apply/undo, richer doctor/report/review flows, non-TTY/JSON polish).
 3. After each phase: run verification, clear temp/cache, ask user to commit.
