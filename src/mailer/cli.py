@@ -17,7 +17,7 @@ from .llm.openai_compatible import OpenAICompatibleClassifier
 from .runtime.ollama import OllamaConfig, OllamaRuntime, cleanup_stale_lockfiles
 from .providers.imap import IMAPConfig, IMAPProvider
 from .core.secrets import get_secret
-from .storage.db import connect, default_db_path, get_message, init_db, list_messages_for_run_view
+from .storage.db import connect, default_db_path, delete_sender_rule, get_message, init_db, list_messages_for_run_view, list_sender_rules, upsert_sender_rule
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -71,6 +71,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_explain = sub.add_parser("explain", help="Explain a message classification.", parents=[common])
     p_explain.add_argument("message_id")
+
+    p_rules = sub.add_parser("rules", help="Manage sender rules.", parents=[common])
+    rules_sub = p_rules.add_subparsers(dest="rules_command")
+    rules_sub.add_parser("list", help="List sender rules.", parents=[common])
+    p_rules_add = rules_sub.add_parser("add", help="Add/update a sender rule.", parents=[common])
+    p_rules_add.add_argument("sender")
+    p_rules_add.add_argument("category")
+    p_rules_add.add_argument("--confidence", type=float, default=1.0)
+    p_rules_rm = rules_sub.add_parser("remove", help="Remove a sender rule.", parents=[common])
+    p_rules_rm.add_argument("sender")
+
+    p_accounts = sub.add_parser("accounts", help="List configured accounts.", parents=[common])
+    p_config = sub.add_parser("config", help="Show config path/info.", parents=[common])
+    p_config.add_argument("action", nargs="?", choices=["show", "path"], default="show")
 
     return parser
 
@@ -339,6 +353,61 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit({"ok": False, "error": "message not found"}, as_json=args.json)
                 return 1
             _emit({"ok": True, "message": row}, as_json=args.json)
+            return 0
+
+        if args.command == "rules":
+            cfg = _load_or_init_config(config_path)
+            conn = connect(default_db_path())
+            init_db(conn)
+            rc = getattr(args, "rules_command", None)
+            if rc in (None, "list"):
+                rows = list_sender_rules(conn, cfg.provider.type, cfg.provider.account_id)
+                conn.close()
+                if args.json:
+                    _emit({"ok": True, "rules": rows}, as_json=True)
+                else:
+                    for r in rows:
+                        print(f"{r['sender_address']}\t{r['category']}\t{r.get('confidence')}\t{r.get('source')}")
+                    if not rows:
+                        print("No sender rules.")
+                return 0
+            if rc == "add":
+                from .core.models import Category
+                try:
+                    cat = Category(args.category)
+                except Exception:
+                    conn.close()
+                    _emit({"ok": False, "error": f"Unknown category: {args.category}"}, as_json=args.json)
+                    return 2
+                upsert_sender_rule(conn, provider=cfg.provider.type, account_id=cfg.provider.account_id, sender_address=args.sender, category=cat.value, confidence=float(args.confidence), evidence_count=1, source="manual")
+                conn.commit()
+                conn.close()
+                _emit({"ok": True, "sender": args.sender.lower(), "category": cat.value}, as_json=args.json)
+                return 0
+            if rc == "remove":
+                n = delete_sender_rule(conn, cfg.provider.type, cfg.provider.account_id, args.sender)
+                conn.commit()
+                conn.close()
+                _emit({"ok": n > 0, "removed": n, "sender": args.sender.lower()}, as_json=args.json)
+                return 0 if n > 0 else 1
+            conn.close()
+            _emit({"ok": False, "error": "Unknown rules subcommand"}, as_json=args.json)
+            return 2
+
+        if args.command == "accounts":
+            cfg = _load_or_init_config(config_path)
+            payload = {"ok": True, "accounts": [{"provider": cfg.provider.type, "account_id": cfg.provider.account_id, "username": cfg.provider.username, "host": cfg.provider.host}]}
+            _emit(payload, as_json=args.json)
+            return 0
+
+        if args.command == "config":
+            cfg = _load_or_init_config(config_path)
+            if getattr(args, "action", "show") == "path":
+                _emit({"ok": True, "config_path": str(config_path)}, as_json=args.json)
+                return 0
+            from .core.config import config_to_dict
+            redacted = config_to_dict(cfg)
+            _emit({"ok": True, "config_path": str(config_path), "config": redacted}, as_json=args.json)
             return 0
 
         if args.command == "apply":

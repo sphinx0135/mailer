@@ -337,3 +337,18 @@ def get_latest_run(conn: sqlite3.Connection, provider: str, account_id: str) -> 
         (provider, account_id),
     ).fetchone()
     return dict(row) if row else None
+
+def list_sender_rules(conn: sqlite3.Connection, provider: str, account_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM sender_rules WHERE provider=? AND account_id=? ORDER BY sender_address ASC",
+        (provider, account_id),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_sender_rule(conn: sqlite3.Connection, provider: str, account_id: str, sender_address: str) -> int:
+    cur = conn.execute(
+        "DELETE FROM sender_rules WHERE provider=? AND account_id=? AND lower(sender_address)=lower(?)",
+        (provider, account_id, sender_address),
+    )
+    return cur.rowcount

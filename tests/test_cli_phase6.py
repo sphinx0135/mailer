@@ -45,3 +45,15 @@ def test_cli_init_noninteractive_and_apply_confirm_guard(tmp_path):
     payload = json.loads(r.stdout)
     assert payload["ok"] is False
     assert "confirmation" in payload["error"].lower()
+
+    # rules/accounts/config commands basic smoke
+    r = _run(["--json", "rules", "add", "promo@shop.example", "Promotions"], cwd=Path.cwd(), env=env)
+    assert r.returncode == 0
+    r = _run(["--json", "rules", "list"], cwd=Path.cwd(), env=env)
+    assert r.returncode == 0
+    rules = json.loads(r.stdout)["rules"]
+    assert any(x["sender_address"] == "promo@shop.example" for x in rules)
+    r = _run(["--json", "accounts"], cwd=Path.cwd(), env=env)
+    assert r.returncode == 0
+    r = _run(["--json", "config", "path"], cwd=Path.cwd(), env=env)
+    assert r.returncode == 0

@@ -97,9 +97,10 @@ Spec defaults already aligned: IMAP first (then Gmail, Graph), folder fallback a
 - Phase 3 complete (baseline): IMAP adapter (PEEK fetch/UIDVALIDITY/capability capture/MOVE fallback scaffold), secret resolution (env/keyring), `doctor`/`init` CLI wiring, fake IMAP tests.
 - Phase 4 baseline present: classify/report/explain fixture-mode flow, mock/OpenAI-compatible classifiers, safety overrides, sender cache/idempotency basics, tests.
 - Phase 5 baseline implemented: `LocalModelRuntime` + Ollama runtime (ephemeral localhost port, lockfile/start-time identity, stale-lock cleanup, stop-on-exit session), CLI `--use-local-model/--llm-model/--ollama-path/--keep-model-loaded`, memory-fit warning (warn-only), external Ollama treated as read-only.
-- Verification: `$env:PYTHONPATH="src"; python -m pytest -q` passes (22 tests). Temp/cache cleaned.
+- Phase 6 in progress (baseline landed): `init` wizard baseline (interactive/non-interactive), `apply`/`undo` commands with confirmation guard + idempotent run resume, IMAP reverse-action scaffold, `report`/`review`/`rules`/`accounts`/`config` CLI commands, phase tests.
+- Verification: `$env:PYTHONPATH="src"; python -m pytest -q` passes (24 tests). Temp/cache cleaned.
 
 ## Next Actions
-1. Commit Phase 5 baseline (recommended message below).
-2. Start Phase 6 (init wizard UX, apply/undo, richer doctor/report/review flows, non-TTY/JSON polish).
+1. Commit Phase 6 baseline checkpoint (recommended message below).
+2. Finish Phase 6 gaps: real provider-backed classify fetch path, richer doctor/apply summaries, TUI/progress/plain-mode polish, safer IMAP undo UID mapping, rules/config UX hardening.
 3. After each phase: run verification, clear temp/cache, ask user to commit.
