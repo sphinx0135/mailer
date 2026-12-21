@@ -42,6 +42,29 @@ def test_graph_contract_shape():
     assert_provider_contract_shape(provider)
 
 
+class FlakyGraphClient(FakeGraphClient):
+    def __init__(self):
+        super().__init__()
+        self.failures = 1
+
+    def update_message_categories(self, **kwargs):
+        if self.failures > 0:
+            self.failures -= 1
+            raise TimeoutError('throttled')
+        return super().update_message_categories(**kwargs)
+
+
+def test_graph_apply_retries_transient_error():
+    fake = FlakyGraphClient()
+    provider = GraphProvider(GraphConfig(account_id='acct'), client=fake)
+    msg = NormalizedMessage(provider='graph', account_id='acct', message_id='g1', subject='Invoice', folder='Inbox', unread=True, headers={'X-Graph-Categories': ''})
+    req = ApplyActionRequest(message=msg, category='Receipts', intended_action=IntendedAction.TAG_ONLY)
+    from mailer.providers.retry import retry_call
+    res = retry_call(lambda: provider.apply_action(req), max_retries=2, base_seconds=0, max_seconds=0, is_retryable=lambda e: isinstance(e, TimeoutError), sleep=lambda _: None, rand=lambda: 0.0)
+    assert res.ok is True
+    assert fake.messages['g1']['categories'] == ['AI/Receipts']
+
+
 def test_graph_apply_and_undo():
     fake = FakeGraphClient()
     provider = GraphProvider(GraphConfig(account_id="acct"), client=fake)

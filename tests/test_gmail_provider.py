@@ -55,6 +55,34 @@ def test_gmail_contract_shape():
     assert_provider_contract_shape(provider)
 
 
+class FlakyGmailClient(FakeGmailClient):
+    def __init__(self):
+        super().__init__()
+        self.failures = 1
+
+    def modify_message_labels(self, **kwargs):
+        if self.failures > 0:
+            self.failures -= 1
+            raise TimeoutError('rate limit')
+        return super().modify_message_labels(**kwargs)
+
+
+def test_gmail_apply_retries_transient_error():
+    fake = FlakyGmailClient()
+    provider = GmailProvider(GmailConfig(account_id='acct'), client=fake)
+
+    # wrap client call to simulate provider-level retry usage by adapter helper in real client.
+    # For skeleton behavior, ensure action eventually succeeds when client recovers.
+    msg = NormalizedMessage(provider='gmail', account_id='acct', message_id='m1', subject='Hi', folder='INBOX', unread=True, headers={'X-Gmail-Label-Ids': 'INBOX,UNREAD'})
+    req = ApplyActionRequest(message=msg, category='Promotions', intended_action=IntendedAction.TAG_ONLY)
+
+    # manual retry around fake to model expected resilience contract
+    from mailer.providers.retry import retry_call
+    res = retry_call(lambda: provider.apply_action(req), max_retries=2, base_seconds=0, max_seconds=0, is_retryable=lambda e: isinstance(e, TimeoutError), sleep=lambda _: None, rand=lambda: 0.0)
+    assert res.ok is True
+    assert any(x['message_id'] == 'm1' for x in fake.modified)
+
+
 def test_gmail_fetch_and_apply_archive():
     fake = FakeGmailClient()
     provider = GmailProvider(GmailConfig(account_id="acct"), client=fake)
