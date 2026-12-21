@@ -11,6 +11,7 @@ from ..core.contracts import (
     TargetFilter,
 )
 from ..core.models import IntendedAction, NormalizedMessage
+from .retry import retry_call
 
 
 class GmailProviderError(RuntimeError):
@@ -46,9 +47,13 @@ class GmailProvider:
 
     def authenticate(self) -> None:
         if self.client is None:
-            raise GmailProviderError(
-                "Gmail OAuth client not configured. Phase 7 skeleton: provide credentials/token setup (BYO OAuth) or inject a client for tests."
-            )
+            # Lazy real-client wiring (optional deps). Tests inject fake client.
+            if self.config.credentials_file and self.config.token_file:
+                self.client = build_gmail_api_client(self.config)
+            else:
+                raise GmailProviderError(
+                    "Gmail OAuth client not configured. Set provider.gmail_credentials_file and provider.gmail_token_file (BYO OAuth), or inject a client for tests."
+                )
         # Real implementation will perform consent/refresh here.
         if hasattr(self.client, "authenticate"):
             self.client.authenticate()
@@ -195,3 +200,96 @@ def _from_name(value: str) -> str | None:
         name = value.split("<", 1)[0].strip().strip('"')
         return name or None
     return None
+
+
+class _GoogleApiGmailClient:
+    """Thin wrapper around googleapiclient for testable injection boundary."""
+
+    def __init__(self, service, *, max_retries: int = 3):
+        self.service = service
+        self.max_retries = max_retries
+
+    def authenticate(self) -> None:
+        # Service is already built with credentials.
+        return None
+
+    def _is_retryable(self, e: Exception) -> bool:
+        status = getattr(getattr(e, 'resp', None), 'status', None)
+        if status in {429, 500, 502, 503, 504}:
+            return True
+        name = type(e).__name__.lower()
+        return 'ratelimit' in name or 'timeout' in name or 'transport' in name
+
+    def _exec(self, req):
+        return retry_call(lambda: req.execute(), max_retries=self.max_retries, base_seconds=1.0, max_seconds=30.0, is_retryable=self._is_retryable)
+
+    def list_messages(self, *, user_id: str, q: str, page_token: str | None, max_results: int | None):
+        req = self.service.users().messages().list(userId=user_id, q=q, pageToken=page_token, maxResults=max_results or 100)
+        return self._exec(req)
+
+    def get_message_metadata(self, *, user_id: str, message_id: str):
+        req = self.service.users().messages().get(
+            userId=user_id,
+            id=message_id,
+            format="metadata",
+            metadataHeaders=["From", "Subject", "Date", "Message-ID", "List-Unsubscribe", "List-Id"],
+        )
+        return self._exec(req)
+
+    def list_labels(self, *, user_id: str):
+        return self._exec(self.service.users().labels().list(userId=user_id))
+
+    def create_label(self, *, user_id: str, name: str):
+        body = {"name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show"}
+        return self._exec(self.service.users().labels().create(userId=user_id, body=body))
+
+    def modify_message_labels(self, *, user_id: str, message_id: str, add_label_ids: list[str], remove_label_ids: list[str]):
+        body = {"addLabelIds": add_label_ids, "removeLabelIds": remove_label_ids}
+        return self._exec(self.service.users().messages().modify(userId=user_id, id=message_id, body=body))
+
+    def batch_modify_messages(self, *, user_id: str, message_ids: list[str], add_label_ids: list[str], remove_label_ids: list[str]):
+        # Gmail allows up to 1000 ids per batchModify.
+        for i in range(0, len(message_ids), 1000):
+            chunk = message_ids[i:i+1000]
+            body = {"ids": chunk, "addLabelIds": add_label_ids, "removeLabelIds": remove_label_ids}
+            self._exec(self.service.users().messages().batchModify(userId=user_id, body=body))
+        return {"ok": True}
+
+
+def build_gmail_api_client(config: GmailConfig):
+    """Build a real Gmail API client (BYO OAuth). Requires optional google deps."""
+    try:
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        from googleapiclient.discovery import build
+    except Exception as e:  # pragma: no cover - depends on optional deps
+        raise GmailProviderError(
+            "Gmail dependencies missing. Install extras: pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib"
+        ) from e
+
+    scopes = list(config.scopes)
+    creds = None
+    token_path = config.token_file
+    cred_path = config.credentials_file
+    if token_path:
+        try:
+            creds = Credentials.from_authorized_user_file(token_path, scopes)
+        except Exception:
+            creds = None
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not cred_path:
+                raise GmailProviderError("Missing gmail_credentials_file for OAuth flow")
+            flow = InstalledAppFlow.from_client_secrets_file(cred_path, scopes)
+            creds = flow.run_local_server(port=0)
+        if token_path:
+            from pathlib import Path
+            p = Path(token_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(creds.to_json(), encoding="utf-8")
+
+    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    return _GoogleApiGmailClient(service)

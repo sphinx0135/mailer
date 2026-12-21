@@ -155,10 +155,25 @@ def _make_provider(cfg: AppConfig):
         )
     if cfg.provider.type == "gmail":
         from .providers.gmail import GmailConfig, GmailProvider
-        return GmailProvider(GmailConfig(account_id=cfg.provider.account_id))
+        return GmailProvider(
+            GmailConfig(
+                account_id=cfg.provider.account_id,
+                credentials_file=cfg.provider.gmail_credentials_file,
+                token_file=cfg.provider.gmail_token_file,
+                user_id=cfg.provider.gmail_user_id or "me",
+            )
+        )
     if cfg.provider.type == "graph":
         from .providers.graph import GraphConfig, GraphProvider
-        return GraphProvider(GraphConfig(account_id=cfg.provider.account_id))
+        return GraphProvider(
+            GraphConfig(
+                account_id=cfg.provider.account_id,
+                tenant_id=cfg.provider.graph_tenant_id or "common",
+                client_id=cfg.provider.graph_client_id,
+                token_cache_file=cfg.provider.graph_token_file,
+                user_id=cfg.provider.graph_user_id or "me",
+            )
+        )
     raise ConfigError(f"Provider not implemented: {cfg.provider.type}")
 
 def _make_classifier(cfg: AppConfig, name: str):
@@ -251,10 +266,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 provider = "imap"
             cfg.provider.type = provider
             cfg.provider.account_id = input("Account id [default]: ").strip() or "default"
-            cfg.provider.host = input("IMAP host (e.g. imap.gmail.com): ").strip()
-            cfg.provider.username = input("IMAP username/email: ").strip()
-            cfg.provider.inbox_folder = input("Inbox folder [INBOX]: ").strip() or "INBOX"
-            cfg.provider.archive_folder = input("Archive folder [Archive]: ").strip() or "Archive"
+            if provider == "imap":
+                cfg.provider.host = input("IMAP host (e.g. imap.gmail.com): ").strip()
+                cfg.provider.username = input("IMAP username/email: ").strip()
+                cfg.provider.inbox_folder = input("Inbox folder [INBOX]: ").strip() or "INBOX"
+                cfg.provider.archive_folder = input("Archive folder [Archive]: ").strip() or "Archive"
+            elif provider == "gmail":
+                cfg.provider.gmail_credentials_file = input("Gmail OAuth credentials.json path: ").strip()
+                cfg.provider.gmail_token_file = input("Gmail token.json path: ").strip()
+                cfg.provider.gmail_user_id = input("Gmail user id [me]: ").strip() or "me"
+            elif provider == "graph":
+                cfg.provider.graph_tenant_id = input("Graph tenant id [common]: ").strip() or "common"
+                cfg.provider.graph_client_id = input("Graph client id: ").strip()
+                cfg.provider.graph_token_file = input("Graph token cache path: ").strip()
+                cfg.provider.graph_user_id = input("Graph user id [me]: ").strip() or "me"
             llm = input("LLM backend [mock/openai_compatible/ollama_external] (mock): ").strip() or "mock"
             if llm in {"mock", "openai_compatible", "ollama_external"}:
                 cfg.llm.provider = "openai_compatible" if llm == "openai_compatible" else ("ollama_external" if llm == "ollama_external" else "openai_compatible")

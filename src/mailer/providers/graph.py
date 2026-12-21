@@ -11,6 +11,7 @@ from ..core.contracts import (
     TargetFilter,
 )
 from ..core.models import IntendedAction, NormalizedMessage
+from .retry import retry_call
 
 
 class GraphProviderError(RuntimeError):
@@ -41,7 +42,10 @@ class GraphProvider:
 
     def authenticate(self) -> None:
         if self.client is None:
-            raise GraphProviderError("Graph client not configured. Phase 7 skeleton: inject client or configure OAuth/BYO credentials.")
+            if self.config.client_id and self.config.token_cache_file:
+                self.client = build_graph_api_client(self.config)
+            else:
+                raise GraphProviderError("Graph client not configured. Set provider.graph_client_id and provider.graph_token_file (BYO OAuth), or inject a client for tests.")
         if hasattr(self.client, "authenticate"):
             self.client.authenticate()
 
@@ -147,5 +151,93 @@ class GraphProvider:
             supports_batch_mutation=True,
             has_stable_message_ids=True,
             tagging_mode="native_tags",
-            notes=["Microsoft Graph adapter skeleton (Phase 7). OAuth/BYO credentials wiring pending."],
+            notes=["Microsoft Graph adapter (Phase 7). OAuth BYO client wiring supported; batching/throttling hardening pending."],
         )
+
+
+class _MsalGraphClient:
+    def __init__(self, config: GraphConfig, *, session=None, token: str, max_retries: int = 3):
+        self.config = config
+        self.session = session
+        self.token = token
+        self.base = "https://graph.microsoft.com/v1.0"
+        self.max_retries = max_retries
+
+    def authenticate(self) -> None:
+        return None
+
+    def _headers(self):
+        return {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+
+    def _is_retryable(self, e: Exception) -> bool:
+        resp = getattr(e, 'response', None)
+        status = getattr(resp, 'status_code', None)
+        return status in {429, 500, 502, 503, 504}
+
+    def _request(self, method: str, url: str, **kwargs):
+        import requests
+        sess = self.session or requests.Session()
+        def _do():
+            resp = sess.request(method, url, headers=self._headers(), timeout=30, **kwargs)
+            if resp.status_code >= 400:
+                # Attach response for retry logic
+                err = requests.HTTPError(f"Graph HTTP {resp.status_code}", response=resp)
+                raise err
+            return resp
+        resp = retry_call(_do, max_retries=self.max_retries, base_seconds=1.0, max_seconds=30.0, is_retryable=self._is_retryable)
+        return resp.json() if resp.content else {"ok": True}
+
+    def list_messages(self, *, user_id: str, folder: str, unread_only: bool, top: int | None, page_token: str | None):
+        if page_token:
+            return self._request('GET', page_token)
+        params = {"": top or 50, "": "id,conversationId,subject,receivedDateTime,isRead,importance,bodyPreview,categories,from"}
+        if unread_only:
+            params[""] = "isRead eq false"
+        url = f"{self.base}/users/{user_id}/mailFolders/{folder}/messages" if user_id != "me" else f"{self.base}/me/mailFolders/{folder}/messages"
+        return self._request('GET', url, params=params)
+
+    def get_message(self, *, user_id: str, message_id: str):
+        url = f"{self.base}/users/{user_id}/messages/{message_id}" if user_id != "me" else f"{self.base}/me/messages/{message_id}"
+        return self._request('GET', url)
+
+    def update_message_categories(self, *, user_id: str, message_id: str, categories: list[str]):
+        url = f"{self.base}/users/{user_id}/messages/{message_id}" if user_id != "me" else f"{self.base}/me/messages/{message_id}"
+        return self._request('PATCH', url, json={"categories": categories})
+
+    def move_message(self, *, user_id: str, message_id: str, destination_folder: str):
+        url = f"{self.base}/users/{user_id}/messages/{message_id}/move" if user_id != "me" else f"{self.base}/me/messages/{message_id}/move"
+        return self._request('POST', url, json={"destinationId": destination_folder})
+
+
+def build_graph_api_client(config: GraphConfig):
+    """Build Graph client using MSAL device-code flow (BYO app registration)."""
+    try:
+        import msal
+        import requests  # noqa: F401
+    except Exception as e:  # pragma: no cover
+        raise GraphProviderError("Graph dependencies missing. Install extras: pip install msal requests") from e
+    from pathlib import Path
+    import json
+
+    cache = msal.SerializableTokenCache()
+    cache_path = Path(config.token_cache_file) if config.token_cache_file else None
+    if cache_path and cache_path.exists():
+        cache.deserialize(cache_path.read_text(encoding="utf-8"))
+    app = msal.PublicClientApplication(config.client_id, authority=f"https://login.microsoftonline.com/{config.tenant_id}", token_cache=cache)
+    scopes = list(config.scopes)
+    result = None
+    accts = app.get_accounts()
+    if accts:
+        result = app.acquire_token_silent(scopes, account=accts[0])
+    if not result:
+        flow = app.initiate_device_flow(scopes=scopes)
+        if "message" not in flow:
+            raise GraphProviderError(f"Failed to start device flow: {flow}")
+        print(flow["message"])
+        result = app.acquire_token_by_device_flow(flow)
+    if not result or "access_token" not in result:
+        raise GraphProviderError(f"Graph auth failed: {result}")
+    if cache_path and cache.has_state_changed():
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(cache.serialize(), encoding="utf-8")
+    return _MsalGraphClient(config, token=result["access_token"])

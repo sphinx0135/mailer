@@ -49,6 +49,15 @@ class ProviderConfig:
     inbox_folder: str = "INBOX"
     archive_folder: str = "Archive"
     auth_method: str = "app_password"  # app_password | oauth
+    # Gmail (BYO OAuth)
+    gmail_credentials_file: str = ""
+    gmail_token_file: str = ""
+    gmail_user_id: str = "me"
+    # Microsoft Graph (BYO OAuth)
+    graph_tenant_id: str = "common"
+    graph_client_id: str = ""
+    graph_token_file: str = ""
+    graph_user_id: str = "me"
 
 
 @dataclass(slots=True)
