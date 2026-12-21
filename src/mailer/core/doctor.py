@@ -66,8 +66,11 @@ def run_doctor(cfg: AppConfig) -> dict[str, Any]:
             checks.append(DoctorCheck("imap_auth", False, str(e)))
         except Exception as e:
             checks.append(DoctorCheck("imap_auth", False, f"{type(e).__name__}: {e}"))
+    elif cfg.provider.type in {"gmail", "graph"}:
+        checks.append(DoctorCheck("provider_adapter", True, f"{cfg.provider.type} adapter skeleton present (OAuth/client wiring pending)")) 
+        checks.append(DoctorCheck("provider_auth", False, f"{cfg.provider.type} OAuth/client configuration not wired in CLI yet")) 
     else:
-        checks.append(DoctorCheck("provider_supported", False, f"{cfg.provider.type} adapter not implemented yet (Phase 7)"))
+        checks.append(DoctorCheck("provider_supported", False, f"{cfg.provider.type} adapter not implemented yet"))
 
     return {
         "ok": all(c.ok for c in checks),

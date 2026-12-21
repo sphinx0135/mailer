@@ -153,6 +153,12 @@ def _make_provider(cfg: AppConfig):
                 account_id=cfg.provider.account_id,
             )
         )
+    if cfg.provider.type == "gmail":
+        from .providers.gmail import GmailConfig, GmailProvider
+        return GmailProvider(GmailConfig(account_id=cfg.provider.account_id))
+    if cfg.provider.type == "graph":
+        from .providers.graph import GraphConfig, GraphProvider
+        return GraphProvider(GraphConfig(account_id=cfg.provider.account_id))
     raise ConfigError(f"Provider not implemented: {cfg.provider.type}")
 
 def _make_classifier(cfg: AppConfig, name: str):
@@ -239,9 +245,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             print("mailer init")
             print("This tool classifies email and can propose/apply organization actions. It never deletes or sends mail.")
-            provider = input("Provider [imap]: ").strip().lower() or "imap"
-            if provider not in {"imap"}:
-                print("Only IMAP is implemented in this phase; using imap.")
+            provider = input("Provider [imap|gmail|graph]: ").strip().lower() or "imap"
+            if provider not in {"imap", "gmail", "graph"}:
+                print("Unknown provider; using imap.")
                 provider = "imap"
             cfg.provider.type = provider
             cfg.provider.account_id = input("Account id [default]: ").strip() or "default"
