@@ -22,6 +22,7 @@ class FakeGmailClient:
             }
         }
         self.modified = []
+        self.batch_calls = []
 
     def list_messages(self, **kwargs):
         return {"messages": [{"id": "m1"}]}
@@ -48,6 +49,12 @@ class FakeGmailClient:
             labels.add(x)
         msg["labelIds"] = sorted(labels)
         return {"id": kwargs["message_id"], "labelIds": msg["labelIds"]}
+
+    def batch_modify_messages(self, **kwargs):
+        self.batch_calls.append(kwargs)
+        for mid in kwargs.get("message_ids", []) or []:
+            self.modify_message_labels(user_id=kwargs.get("user_id"), message_id=mid, add_label_ids=kwargs.get("add_label_ids", []), remove_label_ids=kwargs.get("remove_label_ids", []))
+        return {"ok": True}
 
 
 def test_gmail_contract_shape():
@@ -106,3 +113,26 @@ def test_gmail_fetch_and_apply_archive():
     undo = provider.reverse_action({"message_id": "m1", "before_location": "INBOX", "after_location": "ARCHIVE", "details": res.details})
     assert undo.ok is True
     assert "INBOX" in fake.messages["m1"]["labelIds"]
+
+
+def test_gmail_apply_uses_batch_modify_when_available():
+    fake = FakeGmailClient()
+    fake.messages["m2"] = {
+        "id": "m2", "threadId": "t2", "snippet": "Yo", "labelIds": ["INBOX", "UNREAD"],
+        "payload": {"headers": [
+            {"name": "From", "value": "Bob <bob@example.com>"},
+            {"name": "Subject", "value": "Promo"},
+            {"name": "Date", "value": "Sat, 2 Jan 2026 00:00:00 +0000"},
+            {"name": "Message-ID", "value": "<m2@example.com>"},
+        ]},
+    }
+    provider = GmailProvider(GmailConfig(account_id='acct'), client=fake)
+    msgs = provider.fetch_summaries(["m1", "m2"])
+    reqs = [ApplyActionRequest(message=m, category='Promotions', intended_action=IntendedAction.TAG_AND_ARCHIVE) for m in msgs]
+    results = provider.apply_actions(reqs)
+    assert all(r.ok for r in results)
+    assert len(fake.batch_calls) == 1
+    assert sorted(fake.batch_calls[0]["message_ids"]) == ["m1", "m2"]
+    assert "INBOX" in fake.batch_calls[0]["remove_label_ids"]
+    assert "INBOX" not in fake.messages["m1"]["labelIds"]
+    assert "UNREAD" in fake.messages["m1"]["labelIds"]

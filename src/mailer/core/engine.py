@@ -285,123 +285,136 @@ def apply_planned_actions(
         provider.ensure_tag_destinations(cats)
 
     interrupted = False
-    try:
-        for idx, item in enumerate(plan):
-            message_id = str(item["message_id"])
+    work: list[dict[str, Any]] = []
+    for idx, item in enumerate(plan):
+        message_id = str(item["message_id"])
+        if message_id in already:
+            counts["skipped"] += 1
             if progress:
                 try:
-                    progress("apply_item_start", {"index": idx, "total": len(plan), "message_id": message_id})
+                    progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "skipped"})
                 except Exception:
                     pass
-            if message_id in already:
-                counts["skipped"] += 1
-                if progress:
-                    try:
-                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "skipped"})
-                    except Exception:
-                        pass
-                continue
-            row = conn.execute(
-                "SELECT * FROM messages WHERE provider=? AND account_id=? AND message_id=?",
-                (cfg.provider.type, cfg.provider.account_id, message_id),
-            ).fetchone()
-            if row is None:
-                counts["errors"] += 1
-                if progress:
-                    try:
-                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "error"})
-                    except Exception:
-                        pass
-                continue
-            rowd = dict(row)
-            msg = NormalizedMessage(
-                provider=rowd["provider"],
-                account_id=rowd["account_id"],
-                message_id=rowd["message_id"],
-                thread_id=rowd.get("thread_id"),
-                sender_address=rowd.get("sender_address"),
-                sender_name=rowd.get("sender_name"),
-                subject=rowd.get("subject") or "",
-                date=rowd.get("date"),
-                unread=bool(rowd["unread"]) if rowd.get("unread") is not None else True,
-                starred=bool(rowd["starred"]) if rowd.get("starred") is not None else False,
-                important=None if rowd.get("important") is None else bool(rowd["important"]),
-                folder=rowd.get("folder"),
-                uidvalidity=rowd.get("uidvalidity"),
-            )
-            action = IntendedAction(item.get("intended_action") or rowd.get("intended_action") or IntendedAction.NOOP.value)
-            req = ApplyActionRequest(
-                message=msg,
-                category=str(rowd.get("category") or "Unknown"),
-                intended_action=action,
-                destination_folder=item.get("destination_folder"),
-            )
-            try:
-                result = provider.apply_action(req)
-            except KeyboardInterrupt:
-                interrupted = True
-                conn.commit()
-                break
-            except Exception as e:
-                mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, f"{type(e).__name__}: {e}")
-                counts["errors"] += 1
-                conn.commit()
-                if progress:
-                    try:
-                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "error"})
-                    except Exception:
-                        pass
-                continue
+            continue
+        row = conn.execute(
+            "SELECT * FROM messages WHERE provider=? AND account_id=? AND message_id=?",
+            (cfg.provider.type, cfg.provider.account_id, message_id),
+        ).fetchone()
+        if row is None:
+            counts["errors"] += 1
+            if progress:
+                try:
+                    progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "error"})
+                except Exception:
+                    pass
+            continue
+        rowd = dict(row)
+        msg = NormalizedMessage(
+            provider=rowd["provider"],
+            account_id=rowd["account_id"],
+            message_id=rowd["message_id"],
+            thread_id=rowd.get("thread_id"),
+            sender_address=rowd.get("sender_address"),
+            sender_name=rowd.get("sender_name"),
+            subject=rowd.get("subject") or "",
+            date=rowd.get("date"),
+            unread=bool(rowd["unread"]) if rowd.get("unread") is not None else True,
+            starred=bool(rowd["starred"]) if rowd.get("starred") is not None else False,
+            important=None if rowd.get("important") is None else bool(rowd["important"]),
+            folder=rowd.get("folder"),
+            uidvalidity=rowd.get("uidvalidity"),
+            headers={"Message-ID": rowd.get("message_id_header") or ""},
+        )
+        action = IntendedAction(item.get("intended_action") or rowd.get("intended_action") or IntendedAction.NOOP.value)
+        req = ApplyActionRequest(message=msg, category=str(rowd.get("category") or "Unknown"), intended_action=action, destination_folder=item.get("destination_folder"))
+        work.append({"idx": idx, "rowd": rowd, "msg": msg, "action": action, "req": req, "message_id": message_id})
 
-            if not result.ok:
-                mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, result.error or "apply failed")
-                counts["errors"] += 1
-                conn.commit()
-                if progress:
-                    try:
-                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "error"})
-                    except Exception:
-                        pass
-                continue
-
-            details = {
-                "intended_action": action.value,
-                "category": rowd.get("category"),
-                "source_uid": msg.message_id,
-                "source_folder": msg.folder,
-                "uidvalidity": msg.uidvalidity,
-            }
+    def _record(entry, result):
+        rowd = entry["rowd"]; msg = entry["msg"]; action = entry["action"]; idx = entry["idx"]; message_id = entry["message_id"]
+        if not result.ok:
+            mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, result.error or "apply failed")
+            counts["errors"] += 1
+            conn.commit()
+            status = "error"
+        else:
+            details = {"intended_action": action.value, "category": rowd.get("category"), "source_uid": msg.message_id, "source_folder": msg.folder, "uidvalidity": msg.uidvalidity}
             if getattr(result, "details", None):
                 details.update(result.details)
-            record_action(
-                conn,
-                run_id=run_id,
-                provider=cfg.provider.type,
-                account_id=cfg.provider.account_id,
-                message_id=message_id,
-                action_type="apply",
-                before_location=result.before_location,
-                after_location=result.after_location,
-                before_tags=result.before_tags,
-                after_tags=result.after_tags,
-                details=details,
-            )
+            record_action(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, message_id=message_id, action_type="apply", before_location=result.before_location, after_location=result.after_location, before_tags=result.before_tags, after_tags=result.after_tags, details=details)
             mark_message_applied(conn, cfg.provider.type, cfg.provider.account_id, message_id, after_location=result.after_location, intended_action=action.value)
             if getattr(result, "details", None) and result.details.get("warning"):
-                conn.execute(
-                    "UPDATE messages SET error_text=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
-                    (str(result.details.get("warning"))[:500], utc_now_iso(), cfg.provider.type, cfg.provider.account_id, message_id),
-                )
+                conn.execute("UPDATE messages SET error_text=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?", (str(result.details.get("warning"))[:500], utc_now_iso(), cfg.provider.type, cfg.provider.account_id, message_id))
             counts["applied"] += 1
             conn.commit()
-            if progress:
+            status = "applied"
+        if progress:
+            try:
+                progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": status})
+            except Exception:
+                pass
+
+    try:
+        use_batch = bool(work) and hasattr(provider, "apply_actions") and cfg.provider.type == "gmail"
+        if use_batch:
+            chunk_size = 100  # checkpoint/resume-friendly; batchModify allows up to 1000 ids
+            for i in range(0, len(work), chunk_size):
+                chunk = work[i:i+chunk_size]
+                for e in chunk:
+                    if progress:
+                        try:
+                            progress("apply_item_start", {"index": e["idx"], "total": len(plan), "message_id": e["message_id"]})
+                        except Exception:
+                            pass
                 try:
-                    progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "applied"})
+                    results = provider.apply_actions([e["req"] for e in chunk])
+                except KeyboardInterrupt:
+                    interrupted = True
+                    conn.commit()
+                    break
                 except Exception:
-                    pass
+                    results = []
+                if len(results) != len(chunk):
+                    results = []
+                    for e in chunk:
+                        try:
+                            results.append(provider.apply_action(e["req"]))
+                        except Exception as ex:
+                            results.append(ApplyActionResult(message_id=e["message_id"], ok=False, error=f"{type(ex).__name__}: {ex}"))
+                for e, r in zip(chunk, results):
+                    try:
+                        _record(e, r)
+                    except KeyboardInterrupt:
+                        interrupted = True
+                        conn.commit()
+                        break
+                if interrupted:
+                    break
+        else:
+            for entry in work:
+                if progress:
+                    try:
+                        progress("apply_item_start", {"index": entry["idx"], "total": len(plan), "message_id": entry["message_id"]})
+                    except Exception:
+                        pass
+                try:
+                    result = provider.apply_action(entry["req"])
+                except KeyboardInterrupt:
+                    interrupted = True
+                    conn.commit()
+                    break
+                except Exception as e:
+                    mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, entry["message_id"], f"{type(e).__name__}: {e}")
+                    counts["errors"] += 1
+                    conn.commit()
+                    if progress:
+                        try:
+                            progress("apply_item_done", {"index": entry["idx"], "total": len(plan), "message_id": entry["message_id"], "status": "error"})
+                        except Exception:
+                            pass
+                    continue
+                _record(entry, result)
     except KeyboardInterrupt:
         interrupted = True
-
     finish_run(conn, run_id=run_id, counts=counts)
     conn.commit()
     return {"run_id": run_id, "counts": counts, "resumed": bool(already), "interrupted": interrupted}

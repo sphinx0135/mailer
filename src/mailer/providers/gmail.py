@@ -127,14 +127,12 @@ class GmailProvider:
             self.label_name_to_id[name] = str(label_id)
         return mapping
 
-    def apply_action(self, request: ApplyActionRequest) -> ApplyActionResult:
-        client = self._require_client()
+    def _plan_label_change(self, request: ApplyActionRequest) -> tuple[list[str], list[str], list[str], list[str], str | None, str | None]:
         msg = request.message
         add_ids: list[str] = []
         remove_ids: list[str] = []
         label_name = f"AI/{request.category}" if request.category else None
         if request.intended_action in {IntendedAction.TAG_ONLY, IntendedAction.TAG_AND_ARCHIVE} and label_name:
-            # ensure destination exists / resolve
             mapping = self.ensure_tag_destinations([request.category])
             add_ids.append(mapping[request.category])
         if request.intended_action == IntendedAction.TAG_AND_ARCHIVE:
@@ -143,19 +141,71 @@ class GmailProvider:
         remove_ids = [x for x in remove_ids if x != "UNREAD"]
         raw = (msg.headers or {}).get("X-Gmail-Label-Ids", "")
         before = [x for x in raw.split(",") if x] or ([] if not msg.unread else ["UNREAD"])
-        if not add_ids and not remove_ids:
-            return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=msg.folder, before_tags=before, after_tags=before)
-        client.modify_message_labels(user_id=self.config.user_id, message_id=msg.message_id, add_label_ids=add_ids, remove_label_ids=remove_ids)
         after = sorted(set(before).union(add_ids).difference(remove_ids))
-        return ApplyActionResult(
-            message_id=msg.message_id,
-            ok=True,
-            before_location=msg.folder,
-            after_location=("ARCHIVE" if "INBOX" in remove_ids else msg.folder),
-            before_tags=before,
-            after_tags=after,
-            details={"added_label_ids": add_ids, "removed_label_ids": remove_ids, "label_name": label_name},
-        )
+        after_loc = ("ARCHIVE" if "INBOX" in remove_ids else msg.folder)
+        return add_ids, remove_ids, before, after, after_loc, label_name
+
+    def apply_action(self, request: ApplyActionRequest) -> ApplyActionResult:
+        return self.apply_actions([request])[0]
+
+    def apply_actions(self, requests: Sequence[ApplyActionRequest]) -> list[ApplyActionResult]:
+        client = self._require_client()
+        # Build plans and batch by identical label mutation to reduce quota usage.
+        planned = []
+        for req in requests:
+            add_ids, remove_ids, before, after, after_loc, label_name = self._plan_label_change(req)
+            planned.append({
+                'req': req, 'add': add_ids, 'remove': remove_ids, 'before': before, 'after': after,
+                'after_loc': after_loc, 'label_name': label_name,
+            })
+        results: list[ApplyActionResult | None] = [None] * len(planned)
+        groups: dict[tuple[tuple[str,...], tuple[str,...]], list[int]] = {}
+        for i, p in enumerate(planned):
+            key = (tuple(sorted(p['add'])), tuple(sorted(p['remove'])))
+            if not p['add'] and not p['remove']:
+                msg = p['req'].message
+                results[i] = ApplyActionResult(message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=msg.folder, before_tags=p['before'], after_tags=p['after'])
+                continue
+            groups.setdefault(key, []).append(i)
+
+        for (add_t, rem_t), idxs in groups.items():
+            add_ids = list(add_t)
+            remove_ids = list(rem_t)
+            ids = [planned[i]['req'].message.message_id for i in idxs]
+            try:
+                if len(ids) == 1 or not hasattr(client, 'batch_modify_messages'):
+                    for i in idxs:
+                        msg = planned[i]['req'].message
+                        client.modify_message_labels(user_id=self.config.user_id, message_id=msg.message_id, add_label_ids=add_ids, remove_label_ids=remove_ids)
+                        results[i] = ApplyActionResult(
+                            message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=planned[i]['after_loc'],
+                            before_tags=planned[i]['before'], after_tags=planned[i]['after'],
+                            details={"added_label_ids": add_ids, "removed_label_ids": remove_ids, "label_name": planned[i]['label_name'], "batched": len(ids) > 1},
+                        )
+                else:
+                    client.batch_modify_messages(user_id=self.config.user_id, message_ids=ids, add_label_ids=add_ids, remove_label_ids=remove_ids)
+                    for i in idxs:
+                        msg = planned[i]['req'].message
+                        results[i] = ApplyActionResult(
+                            message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=planned[i]['after_loc'],
+                            before_tags=planned[i]['before'], after_tags=planned[i]['after'],
+                            details={"added_label_ids": add_ids, "removed_label_ids": remove_ids, "label_name": planned[i]['label_name'], "batched": True, "batch_size": len(ids)},
+                        )
+            except Exception as e:
+                # Fallback: try individually so one bad id doesn't hide others; preserve per-message errors.
+                for i in idxs:
+                    msg = planned[i]['req'].message
+                    try:
+                        client.modify_message_labels(user_id=self.config.user_id, message_id=msg.message_id, add_label_ids=add_ids, remove_label_ids=remove_ids)
+                        results[i] = ApplyActionResult(
+                            message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=planned[i]['after_loc'],
+                            before_tags=planned[i]['before'], after_tags=planned[i]['after'],
+                            details={"added_label_ids": add_ids, "removed_label_ids": remove_ids, "label_name": planned[i]['label_name'], "batched_fallback": True, "batch_error": f"{type(e).__name__}: {e}"},
+                        )
+                    except Exception as ie:
+                        results[i] = ApplyActionResult(message_id=msg.message_id, ok=False, before_location=msg.folder, after_location=msg.folder, before_tags=planned[i]['before'], after_tags=planned[i]['before'], error=f"{type(ie).__name__}: {ie}")
+        # type narrowing
+        return [r for r in results if r is not None]
 
     def reverse_action(self, action_log_entry: dict) -> ApplyActionResult:
         client = self._require_client()
@@ -217,11 +267,32 @@ class _GoogleApiGmailClient:
         status = getattr(getattr(e, 'resp', None), 'status', None)
         if status in {429, 500, 502, 503, 504}:
             return True
+        # Some googleapiclient errors expose status via .status_code or args payloads; be conservative.
+        status2 = getattr(e, 'status_code', None)
+        if status2 in {429, 500, 502, 503, 504}:
+            return True
         name = type(e).__name__.lower()
-        return 'ratelimit' in name or 'timeout' in name or 'transport' in name
+        text = str(e).lower()
+        return 'ratelimit' in name or 'timeout' in name or 'transport' in name or 'temporarily unavailable' in text
 
     def _exec(self, req):
-        return retry_call(lambda: req.execute(), max_retries=self.max_retries, base_seconds=1.0, max_seconds=30.0, is_retryable=self._is_retryable)
+        def _do():
+            try:
+                return req.execute()
+            except Exception as e:
+                status = getattr(getattr(e, 'resp', None), 'status', None) or getattr(e, 'status_code', None)
+                if status == 401:
+                    # One refresh attempt for expired/revoked-in-memory creds; caller owns token persistence.
+                    try:
+                        creds = getattr(self.service, '_http', None)
+                        credentials = getattr(self.service, '_credentials', None) or getattr(creds, 'credentials', None)
+                        if credentials and getattr(credentials, 'expired', False) and getattr(credentials, 'refresh_token', None):
+                            from google.auth.transport.requests import Request
+                            credentials.refresh(Request())
+                    except Exception:
+                        pass
+                raise
+        return retry_call(_do, max_retries=self.max_retries, base_seconds=1.0, max_seconds=30.0, is_retryable=self._is_retryable)
 
     def list_messages(self, *, user_id: str, q: str, page_token: str | None, max_results: int | None):
         req = self.service.users().messages().list(userId=user_id, q=q, pageToken=page_token, maxResults=max_results or 100)
