@@ -98,8 +98,23 @@ def build_parser() -> argparse.ArgumentParser:
 def _emit(payload: dict, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        for k, v in payload.items():
+        return
+    # Human-friendly default: prefer compact summaries; keep full dict fallback minimal.
+    if "messages" in payload and isinstance(payload.get("messages"), list) and len(payload) <= 3:
+        for m in payload["messages"]:
+            if isinstance(m, dict):
+                print("\t".join(str(m.get(k, "")) for k in ("message_id", "category", "intended_action", "status", "subject")))
+        return
+    for k, v in payload.items():
+        if k in {"messages", "sample", "decisions"}:
+            continue
+        if k == "config" and isinstance(v, dict):
+            print("config:")
+            print(json.dumps(v, indent=2, ensure_ascii=False))
+            continue
+        if isinstance(v, (dict, list)):
+            print(f"{k}: {json.dumps(v, ensure_ascii=False)}")
+        else:
             print(f"{k}: {v}")
 
 
@@ -207,8 +222,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("mailer init")
                 print("This tool classifies email and can propose/apply organization actions. It never deletes or sends mail.")
                 print(f"Config exists: {config_path}")
-                print("Press Enter to keep existing config, or type RESET to overwrite with defaults:")
-                ans = input().strip().upper()
+                if force:
+                    ans = "RESET"
+                else:
+                    print("Press Enter to keep existing config, or type RESET to overwrite with defaults:")
+                    ans = input().strip().upper()
                 if ans != "RESET":
                     _emit({"ok": True, "config_path": str(config_path), "provider": cfg.provider.type, "note": "Kept existing config."}, as_json=args.json)
                     return 0
@@ -350,7 +368,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 classifier = _make_classifier(cfg, args.llm)
                 conn = connect(default_db_path())
                 init_db(conn)
-                result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id)
+                audit_event("classify.start", details={"run_id": run_id, "total": len(messages), "skipped_existing": skipped_existing, "fetched": original_total, "llm": args.llm})
+                def _progress(event, info):
+                    if args.json or args.quiet or args.plain or (not sys.stdout.isatty()):
+                        return
+                    if event == "classify_batch_start":
+                        total = info.get("total", 0)
+                        done = min(info.get("offset", 0), total)
+                        print(f"[classify] batch {done}/{total} ...")
+                    elif event == "classify_batch_done":
+                        print(f"[classify] done={info.get('classified',0)} errors={info.get('errors',0)} llm_calls={info.get('llm_calls',0)}")
+                result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id, progress=_progress)
                 conn.close()
 
             payload = {"ok": not result.get("interrupted"), "run_id": result["run_id"], "counts": result["counts"] , "skipped_existing": skipped_existing, "fetched": original_total, "interrupted": bool(result.get("interrupted"))}
@@ -358,6 +386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 payload["resume_command"] = f"python -m mailer classify --run-id {result['run_id']}"
             if runtime_note:
                 payload["local_model"] = runtime_note
+            audit_event("classify.result", ok=payload["ok"], details={"run_id": result["run_id"], "counts": result.get("counts", {}), "interrupted": bool(result.get("interrupted")), "skipped_existing": skipped_existing})
             _emit(payload, as_json=args.json)
             return 130 if result.get("interrupted") else 0
 
@@ -385,14 +414,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.json:
                 _emit(summary, as_json=True)
             else:
-                print(f"Account: {summary['account']}")
-                print(f"Messages: {summary['total']}")
+                if not args.plain:
+                    print(f"Account: {summary['account']}")
+                    print(f"Messages: {summary['total']}")
                 for k, v in summary["by_category"].items():
-                    print(f"  category.{k}: {v}")
+                    print(("category." if not args.plain else "") + f"{k}: {v}")
                 for k, v in summary["by_action"].items():
-                    print(f"  action.{k}: {v}")
-                for r in rows[:10]:
-                    print(f"- {r['message_id']}\t{r.get('category')}\t{r.get('intended_action')}\t{(r.get('subject') or '')[:60]}")
+                    print(("action." if not args.plain else "") + f"{k}: {v}")
+                if not args.quiet:
+                    for r in rows[:10]:
+                        if args.plain:
+                            print(f"{r['message_id']}\t{r.get('category')}\t{r.get('intended_action')}\t{(r.get('subject') or '')}")
+                        else:
+                            print(f"- {r['message_id']}\t{r.get('category')}\t{r.get('intended_action')}\t{(r.get('subject') or '')[:60]}")
             return 0
 
         if args.command == "review":
@@ -406,8 +440,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit({"ok": True, "messages": rows}, as_json=True)
             else:
                 for r in rows:
-                    print(f"{r['message_id']}\t{r.get('category')}\t{r.get('confidence')}\t{r.get('intended_action')}\t{(r.get('subject') or '')[:60]}")
-                if not rows:
+                    subj = (r.get('subject') or '')
+                    if not args.plain:
+                        subj = subj[:60]
+                    print(f"{r['message_id']}\t{r.get('category')}\t{r.get('confidence')}\t{r.get('intended_action')}\t{subj}")
+                if not rows and not args.quiet:
                     print("No pending actions.")
             return 0
 
@@ -418,9 +455,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             row = get_message(conn, cfg.provider.type, cfg.provider.account_id, args.message_id)
             conn.close()
             if not row:
-                _emit({"ok": False, "error": "message not found"}, as_json=args.json)
+                _emit({"ok": False, "error": "message not found", "message_id": args.message_id}, as_json=args.json)
                 return 1
-            _emit({"ok": True, "message": row}, as_json=args.json)
+            if args.json:
+                _emit({"ok": True, "message": row}, as_json=True)
+            else:
+                print(f"message_id: {row.get('message_id')}")
+                print(f"category: {row.get('category')}")
+                print(f"confidence: {row.get('confidence')}")
+                print(f"intended_action: {row.get('intended_action')}")
+                print(f"status: {row.get('status')}")
+                print(f"reason: {row.get('reason')}")
+                print(f"subject: {row.get('subject')}")
             return 0
 
         if args.command == "rules":
@@ -503,6 +549,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "by_category": by_category,
                 "sample": [{"message_id": p.get("message_id"), "category": p.get("category"), "subject": p.get("subject")} for p in plan[:10]],
             }
+            if not args.json and not args.quiet and plan:
+                print(f"Apply plan: {len(plan)} action(s) for {summary['account']}")
+                for k, v in by_action.items():
+                    print(f"{('action.' if not args.plain else '')}{k}: {v}")
             if not plan:
                 conn.close()
                 _emit({**summary, "message": "No pending actions to apply."}, as_json=args.json)
@@ -510,6 +560,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             if args.run_id:
                 audit_event("apply.resume_requested", details={"run_id": args.run_id, "planned": len(plan)})
+            audit_event("apply.confirmed", details={"run_id": args.run_id, "planned": len(plan), "by_action": by_action})
 
             confirmed = bool(args.confirm_apply or args.yes)
             if not confirmed:
@@ -529,9 +580,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("Sample:")
                 for item in summary["sample"][:5]:
                     print(f"  - {item['message_id']}\t{item.get('category')}\t{(item.get('subject') or '')[:60]}")
-                print("Type APPLY to continue:")
-                answer = input().strip()
-                if answer != "APPLY":
+                ans = input("Type APPLY to continue: ").strip()
+                if ans != "APPLY":
                     conn.close()
                     _emit({"ok": False, "error": "Apply cancelled."}, as_json=args.json)
                     return 1
@@ -539,7 +589,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             provider = _make_provider(cfg)
             try:
                 provider.authenticate()
-                result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, run_id=args.run_id)
+                def _progress(event, info):
+                    if args.json or args.quiet or args.plain or (not sys.stdout.isatty()):
+                        return
+                    if event == "apply_item_start":
+                        print(f"[apply] {info.get('index',0)+1}/{info.get('total',0)} {info.get('message_id')}")
+                    elif event == "apply_item_done":
+                        print(f"[apply] {info.get('index',0)+1}/{info.get('total',0)} {info.get('message_id')} -> {info.get('status')}")
+                audit_event("apply.start", details={"run_id": args.run_id, "planned": len(plan)})
+                result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, run_id=args.run_id, progress=_progress)
             finally:
                 try:
                     provider.close()
@@ -562,6 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             init_db(conn)
             try:
                 provider.authenticate()
+                audit_event("undo.start", details={"target_run_id": args.run_id})
                 result = undo_run(conn=conn, cfg=cfg, provider=provider, run_id=args.run_id)
             finally:
                 try:
@@ -574,6 +633,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"ok": ok, **result}, as_json=args.json)
             return 0 if ok else 3
 
+        audit_event("cli.unknown_command", ok=False, details={"command": args.command})
         print(f"{args.command}: not implemented yet")
         return 2
     except ConfigError as e:
@@ -584,3 +644,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         audit_event("cli.interrupted", ok=False, details={"command": getattr(args, 'command', None)})
         _emit({"ok": False, "error": "interrupted"}, as_json=getattr(args, 'json', False))
         return 130
+    except Exception as e:
+        audit_event("cli.error", ok=False, details={"command": getattr(args, 'command', None), "type": type(e).__name__, "error": str(e)[:200]})
+        _emit({"ok": False, "error": f"{type(e).__name__}: {e}"}, as_json=getattr(args, 'json', False))
+        return 1

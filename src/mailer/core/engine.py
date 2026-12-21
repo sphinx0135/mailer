@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import asdict
 from typing import Any, Iterable, Optional, Sequence
@@ -108,6 +109,7 @@ def classify_messages(
     tagging_mode: str = "folders",
     run_id: str | None = None,
     mode: str = "classify",
+    progress=None,
 ) -> dict[str, Any]:
     run_id = run_id or str(uuid.uuid4())
     config_snapshot = config_to_dict(cfg)
@@ -157,6 +159,11 @@ def classify_messages(
     try:
         for i in range(0, len(to_classify), batch_size):
             batch = to_classify[i : i + batch_size]
+            if progress:
+                try:
+                    progress("classify_batch_start", {"offset": i, "batch_size": len(batch), "total": len(to_classify)})
+                except Exception:
+                    pass
             try:
                 resp = classifier.classify_batch(batch)
                 counts["llm_calls"] += 1
@@ -201,6 +208,11 @@ def classify_messages(
                     upsert_message(conn, _message_row(msg, status=MessageStatus.ERROR, classification=None, intended_action=IntendedAction.NOOP, error_text=f"{type(e).__name__}: {e}"))
                     counts["errors"] += 1
             conn.commit()
+            if progress:
+                try:
+                    progress("classify_batch_done", {"offset": i, "batch_size": len(batch), "classified": counts["classified"], "errors": counts["errors"], "llm_calls": counts["llm_calls"]})
+                except Exception:
+                    pass
     except KeyboardInterrupt:
         interrupted = True
 
@@ -251,13 +263,19 @@ def apply_planned_actions(
     plan: list[dict[str, Any]],
     run_id: Optional[str] = None,
     mode: str = "apply",
+    progress=None,
 ) -> dict[str, Any]:
     from ..storage.db import finish_run, get_run, list_actions_for_run, mark_message_applied, mark_message_error, record_action, start_run
     from ..core.contracts import ApplyActionRequest
 
     run_id = run_id or str(uuid.uuid4())
-    if get_run(conn, run_id) is None:
+    run = get_run(conn, run_id)
+    if run is None:
         start_run(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, mode=mode, config_snapshot=config_to_dict(cfg))
+    else:
+        # Resume must stay on the same account/provider context.
+        if str(run.get('provider')) != cfg.provider.type or str(run.get('account_id')) != cfg.provider.account_id:
+            raise ValueError(f'run_id belongs to a different account: {run.get("provider")}:{run.get("account_id")}')
 
     already = {a["message_id"] for a in list_actions_for_run(conn, run_id) if a.get("action_type") == "apply"}
     counts = {"planned": len(plan), "applied": 0, "skipped": 0, "errors": 0}
@@ -268,10 +286,20 @@ def apply_planned_actions(
 
     interrupted = False
     try:
-        for item in plan:
+        for idx, item in enumerate(plan):
             message_id = str(item["message_id"])
+            if progress:
+                try:
+                    progress("apply_item_start", {"index": idx, "total": len(plan), "message_id": message_id})
+                except Exception:
+                    pass
             if message_id in already:
                 counts["skipped"] += 1
+                if progress:
+                    try:
+                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "skipped"})
+                    except Exception:
+                        pass
                 continue
             row = conn.execute(
                 "SELECT * FROM messages WHERE provider=? AND account_id=? AND message_id=?",
@@ -279,6 +307,11 @@ def apply_planned_actions(
             ).fetchone()
             if row is None:
                 counts["errors"] += 1
+                if progress:
+                    try:
+                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "error"})
+                    except Exception:
+                        pass
                 continue
             rowd = dict(row)
             msg = NormalizedMessage(
@@ -307,17 +340,28 @@ def apply_planned_actions(
                 result = provider.apply_action(req)
             except KeyboardInterrupt:
                 interrupted = True
+                conn.commit()
                 break
             except Exception as e:
                 mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, f"{type(e).__name__}: {e}")
                 counts["errors"] += 1
                 conn.commit()
+                if progress:
+                    try:
+                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "error"})
+                    except Exception:
+                        pass
                 continue
 
             if not result.ok:
                 mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, result.error or "apply failed")
                 counts["errors"] += 1
                 conn.commit()
+                if progress:
+                    try:
+                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "error"})
+                    except Exception:
+                        pass
                 continue
 
             details = {
@@ -343,8 +387,18 @@ def apply_planned_actions(
                 details=details,
             )
             mark_message_applied(conn, cfg.provider.type, cfg.provider.account_id, message_id, after_location=result.after_location, intended_action=action.value)
+            if getattr(result, "details", None) and result.details.get("warning"):
+                conn.execute(
+                    "UPDATE messages SET error_text=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
+                    (str(result.details.get("warning"))[:500], utc_now_iso(), cfg.provider.type, cfg.provider.account_id, message_id),
+                )
             counts["applied"] += 1
             conn.commit()
+            if progress:
+                try:
+                    progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "applied"})
+                except Exception:
+                    pass
     except KeyboardInterrupt:
         interrupted = True
 
@@ -354,7 +408,7 @@ def apply_planned_actions(
 
 
 def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:
-    from ..storage.db import finish_run, list_actions_for_run, start_run
+    from ..storage.db import finish_run, list_actions_for_run, record_action, start_run
 
     actions = list_actions_for_run(conn, run_id)
     to_undo = [a for a in actions if a.get("action_type") == "apply"]
@@ -366,15 +420,57 @@ def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:
             result = provider.reverse_action(action)
         except Exception as e:
             counts["errors"] += 1
+            record_action(
+                conn,
+                run_id=undo_run_id,
+                provider=str(action.get("provider") or cfg.provider.type),
+                account_id=str(action.get("account_id") or cfg.provider.account_id),
+                message_id=str(action.get("message_id")),
+                action_type="undo_error",
+                before_location=action.get("after_location"),
+                after_location=action.get("before_location"),
+                before_tags=[],
+                after_tags=[],
+                details={"source_run_id": run_id, "source_action_id": action.get("id"), "error": f"{type(e).__name__}: {e}"},
+            )
+            conn.commit()
             continue
+        details = action.get("details") if isinstance(action.get("details"), dict) else {}
+        original_action = details.get("intended_action")
         if result.ok:
             conn.execute(
-                "UPDATE messages SET status='classified', intended_action='noop', current_location=COALESCE(?, current_location), updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
-                (result.after_location or action.get("before_location"), utc_now_iso(), cfg.provider.type, cfg.provider.account_id, str(action.get("message_id"))),
+                "UPDATE messages SET status='classified', intended_action=COALESCE(?, 'noop'), current_location=COALESCE(?, current_location), error_text=NULL, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
+                (original_action, result.after_location or action.get("before_location"), utc_now_iso(), cfg.provider.type, cfg.provider.account_id, str(action.get("message_id"))),
+            )
+            record_action(
+                conn,
+                run_id=undo_run_id,
+                provider=cfg.provider.type,
+                account_id=cfg.provider.account_id,
+                message_id=str(action.get("message_id")),
+                action_type="undo",
+                before_location=result.before_location,
+                after_location=result.after_location,
+                before_tags=result.before_tags,
+                after_tags=result.after_tags,
+                details={"source_run_id": run_id, "source_action_id": action.get("id"), "result": getattr(result, "details", None)},
             )
             counts["undone"] += 1
         else:
             counts["errors"] += 1
+            record_action(
+                conn,
+                run_id=undo_run_id,
+                provider=cfg.provider.type,
+                account_id=cfg.provider.account_id,
+                message_id=str(action.get("message_id")),
+                action_type="undo_error",
+                before_location=result.before_location or action.get("after_location"),
+                after_location=result.after_location or action.get("before_location"),
+                before_tags=result.before_tags,
+                after_tags=result.after_tags,
+                details={"source_run_id": run_id, "source_action_id": action.get("id"), "error": result.error, "result": getattr(result, "details", None)},
+            )
         conn.commit()
     finish_run(conn, run_id=undo_run_id, counts=counts)
     conn.commit()

@@ -209,6 +209,24 @@ class IMAPProvider(MailProvider):
             return None, self.uidvalidity
         return ids[0], self.uidvalidity
 
+    def _fetch_message_id_for_uid(self, folder: str, uid: str) -> Optional[str]:
+        conn = self._require_conn()
+        if not uid:
+            return None
+        if self.selected_folder != folder:
+            self._select(folder, readonly=True)
+        typ, data = conn.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        if typ != "OK" or not data:
+            return None
+        for item in data:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            raw = item[1] if isinstance(item[1], (bytes, bytearray)) else b""
+            msg = message_from_bytes(raw)
+            val = _decode(msg.get("Message-ID"))
+            return val or None
+        return None
+
     def apply_action(self, request: ApplyActionRequest) -> ApplyActionResult:
         conn = self._require_conn()
         msg = request.message
@@ -239,8 +257,10 @@ class IMAPProvider(MailProvider):
             else:
                 conn.expunge()
 
-        # IMAP UID changes on move/copy. Best-effort resolve new UID by Message-ID (PEEK search).
+        # Capture Message-ID before move so undo can locate destination UID safely.
         msgid_header = (msg.headers or {}).get("Message-ID") or ""
+        if not msgid_header:
+            msgid_header = self._fetch_message_id_for_uid(folder, msg.message_id) or ""
         new_uid, dest_uidvalidity = self._resolve_uid_by_message_id(dest, msgid_header)
         after_location = f"{dest}:{new_uid}" if new_uid else f"{dest}:unknown"
         details = {
@@ -251,7 +271,14 @@ class IMAPProvider(MailProvider):
             "dest_uid": new_uid,
             "dest_uidvalidity": dest_uidvalidity,
             "message_id_header": msgid_header,
+            "undo_confidence": "message_id" if (new_uid and msgid_header) else "weak",
         }
+        # Move already happened; record success but keep warning in details.
+        if not new_uid:
+            details["warning"] = "Applied move but could not resolve destination UID; undo may be unavailable"
+            details["undo_available"] = False
+        else:
+            details["undo_available"] = True
         return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=after_location, before_tags=before_tags, after_tags=before_tags, details=details)
 
     def reverse_action(self, action_log_entry: dict) -> ApplyActionResult:
@@ -272,16 +299,35 @@ class IMAPProvider(MailProvider):
         before_folder = before_location.split(":", 1)[0] if ":" in before_location else (details.get("source_folder") or self.config.inbox_folder)
         after_folder = after_location.split(":", 1)[0] if ":" in after_location else (details.get("dest_folder") or None)
         if not after_folder or not message_id:
-            return ApplyActionResult(message_id=message_id, ok=False, error="Missing undo location metadata")
+            return ApplyActionResult(message_id=message_id, ok=False, error="Missing undo location metadata", details={"before_location": before_location, "after_location": after_location})
 
         after_uid = after_location.split(":", 1)[1] if ":" in after_location else ""
         if not after_uid or after_uid == "unknown":
             after_uid = str(details.get("dest_uid") or "")
+        msgid_header = str(details.get("message_id_header") or "")
+        if (not after_uid or after_uid == "unknown") and msgid_header:
+            resolved_uid, resolved_uv = self._resolve_uid_by_message_id(after_folder, msgid_header)
+            after_uid = resolved_uid or ""
+            if resolved_uv is not None:
+                details["dest_uidvalidity"] = resolved_uv
         if not after_uid or after_uid == "unknown":
-            return ApplyActionResult(message_id=message_id, ok=False, error="Cannot undo IMAP move: resulting UID unknown")
+            return ApplyActionResult(message_id=message_id, ok=False, before_location=after_location or None, after_location=before_location or None, error="Cannot undo IMAP move: resulting UID unknown", details={"dest_folder": after_folder, "message_id_header": msgid_header, "hint": "Open mailbox and locate by Message-ID manually; no safe UID to undo."})
 
-        if self.selected_folder != after_folder:
-            self._select(after_folder, readonly=False)
+        # Always select target folder in read-write mode before mutation.
+        self._select(after_folder, readonly=False)
+
+        # Extra safety: if we have both UID and Message-ID, verify the target message matches.
+        if msgid_header and after_uid:
+            actual = self._fetch_message_id_for_uid(after_folder, after_uid)
+            if actual and actual != msgid_header:
+                return ApplyActionResult(
+                    message_id=message_id,
+                    ok=False,
+                    before_location=after_location,
+                    after_location=after_location,
+                    error="Cannot undo IMAP move: UID does not match recorded Message-ID",
+                    details={"dest_folder": after_folder, "dest_uid": after_uid, "expected_message_id": msgid_header, "actual_message_id": actual},
+                )
 
         # If we know UIDVALIDITY, refuse when it doesn't match (safety).
         expected_uidvalidity = details.get("dest_uidvalidity")
