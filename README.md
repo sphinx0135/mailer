@@ -1,6 +1,6 @@
-# mailer
+# Mailer
 
-mailer is a spec-driven CLI for inbox triage. It classifies messages, shows you a reviewable plan, and only applies mailbox changes when you explicitly confirm.
+Mailer is a spec-driven CLI for inbox triage. It classifies messages, shows you a reviewable plan, and only applies mailbox changes when you explicitly confirm.
 
 ## Features
 
