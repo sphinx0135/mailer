@@ -5,14 +5,15 @@ import json
 import sys
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence
 
 from . import __version__
 from .core.config import AppConfig, ConfigError, config_to_dict, default_config_path, load_config, save_config
 from .core.audit import audit_event
 from .core.doctor import run_doctor
-from .core.engine import apply_planned_actions, classify_messages, plan_apply, undo_run
+from .core.engine import apply_chat_overrides, apply_planned_actions, classify_messages, plan_apply, undo_run
 from .core.models import NormalizedMessage
+from .core.chat import ChatPolicy, parse_action_command, parse_chat_input
 from .llm.mock import MockClassifier
 from .llm.openai_compatible import OpenAICompatibleClassifier
 from .runtime.ollama import OllamaConfig, OllamaRuntime, cleanup_stale_lockfiles
@@ -91,6 +92,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_config.add_argument("action", nargs="?", choices=["show", "path"], default="show")
 
     sub.add_parser("version", help="Show version.", parents=[common])
+    p_chat = sub.add_parser("chat", help="Interactive triage chat/agent REPL.", parents=[common])
+    p_chat.add_argument("--limit", type=int, default=None, help="Max messages per /classify.")
+    p_chat.add_argument("--llm", choices=["mock", "openai_compatible", "ollama_external"], default="mock", help="Classifier backend for /classify.")
 
     return parser
 
@@ -176,13 +180,13 @@ def _make_provider(cfg: AppConfig):
         )
     raise ConfigError(f"Provider not implemented: {cfg.provider.type}")
 
-def _make_classifier(cfg: AppConfig, name: str):
+def _make_classifier(cfg: AppConfig, name: str, *, policy_text: str = ""):
     if name == "mock":
         return MockClassifier(model=cfg.llm.model or "mock-model")
     if name in {"openai_compatible", "ollama_external"}:
         if not cfg.llm.model:
             raise ConfigError("llm.model is required for openai_compatible/ollama_external classifier")
-        return OpenAICompatibleClassifier(cfg.llm)
+        return OpenAICompatibleClassifier(cfg.llm, policy_text=policy_text)
     raise ConfigError(f"Unsupported classifier: {name}")
 
 
@@ -203,7 +207,141 @@ class _ManagedRuntimeSession:
         return False
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+_CHAT_HELP = """\
+Commands:
+  <plain text>            Add a triage instruction/policy for /classify (no reply writing)
+  /classify               Fetch and classify pending messages with current policy
+  /review                 List pending actions (dry-run)
+  /report                 Show classification summary
+  /apply                  Apply pending actions (requires typing APPLY to confirm)
+  /undo <run_id>          Undo a previous apply run
+  /trash <category>       Mark category for Gmail Trash (soft delete, reversible)
+  /archive <category>     Mark category for tag + archive
+  /tag <category>         Mark category for tag only
+  /keep <category>        Skip category
+  /policy                 Show current instructions and overrides
+  /clear                  Clear instructions and overrides
+  /help                   Show this help
+  /exit                   Quit
+"""
+
+
+def _run_chat(args: argparse.Namespace, config_path: Path) -> int:
+    policy = ChatPolicy()
+    base_argv = ["--plain"]
+    print("mailer chat - type /help for commands, /exit to quit")
+
+    while True:
+        try:
+            line = input("mailer> ")
+        except EOFError:
+            print()
+            return 0
+        except KeyboardInterrupt:
+            print()
+            return 130
+
+        cmd = parse_chat_input(line)
+        kind = cmd.kind
+        if kind == "empty":
+            continue
+        if kind == "exit":
+            return 0
+        if kind == "help":
+            print(_CHAT_HELP, end="")
+            continue
+        if kind == "instruction":
+            policy.add_instruction(cmd.arg)
+            print(f"Instruction added ({len(policy.instructions)} total).")
+            continue
+        if kind == "policy":
+            if not policy.instructions and not policy.overrides:
+                print("No instructions or overrides in this session.")
+            else:
+                for text in policy.instructions:
+                    print(f"instruction: {text}")
+                for cat, action in sorted(policy.overrides.items(), key=lambda kv: kv[0].value):
+                    print(f"override: {cat.value} -> {action.value}")
+            continue
+        if kind == "clear":
+            policy.clear()
+            print("Session policy cleared.")
+            continue
+        if kind == "set_action":
+            try:
+                action, cat = parse_action_command(cmd.arg)
+            except ValueError as e:
+                print(str(e))
+                continue
+            policy.set_override(cat, action)
+            cfg = _load_or_init_config(config_path)
+            conn = connect(default_db_path())
+            init_db(conn)
+            try:
+                counts = apply_chat_overrides(conn, cfg=cfg, overrides={cat: action})
+            finally:
+                conn.close()
+            print(
+                f"{cat.value} -> {action.value}: "
+                f"{counts['updated']} pending message(s) updated"
+                + (f", {counts['protected']} protected" if counts["protected"] else "")
+            )
+            if action.value == "trash":
+                print("Gmail Trash is soft-delete (reversible with /undo); run /review then /apply.")
+            continue
+        if kind == "unknown":
+            print(f"Unknown command: {cmd.arg} (type /help)")
+            continue
+
+        if kind == "classify":
+            rc = main(
+                base_argv + ["classify", "--llm", args.llm] + (["--limit", str(args.limit)] if args.limit is not None else []),
+                policy_text=policy.prompt_text(),
+                overrides=policy.overrides or None,
+            )
+            if rc == 130:
+                return 130
+            continue
+        if kind == "review":
+            main(base_argv + ["review"] + (["--limit", str(args.limit)] if args.limit is not None else []))
+            continue
+        if kind == "report":
+            main(base_argv + ["report"] + (["--limit", str(args.limit)] if args.limit is not None else []))
+            continue
+        if kind == "apply":
+            cfg = _load_or_init_config(config_path)
+            conn = connect(default_db_path())
+            init_db(conn)
+            pending = plan_apply(conn, cfg=cfg, limit=args.limit)
+            conn.close()
+            if not pending:
+                print("No pending actions.")
+                continue
+            trash_count = sum(1 for p in pending if p.get("intended_action") == "trash")
+            prompt = f"Apply {len(pending)} action(s)"
+            if trash_count:
+                prompt += f" ({trash_count} to Gmail Trash)"
+            print(prompt + "? type APPLY to confirm:")
+            try:
+                confirm = input("confirm> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                continue
+            if confirm.strip() != "APPLY":
+                print("Cancelled.")
+                continue
+            main(base_argv + ["apply", "--confirm-apply"] + (["--limit", str(args.limit)] if args.limit is not None else []))
+            continue
+        if kind == "undo":
+            if not cmd.arg:
+                print("Usage: /undo <run_id>")
+                continue
+            main(base_argv + ["undo", cmd.arg])
+            continue
+    return 0
+
+
+def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides: Optional[dict] = None) -> int:
     parser = build_parser()
     raw = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(argv)
@@ -396,7 +534,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         cfg.llm.provider = "ollama_managed" if runtime_status.managed else "ollama_external"
                     runtime_note = runtime_status.detail
 
-                classifier = _make_classifier(cfg, args.llm)
+                classifier = _make_classifier(cfg, args.llm, policy_text=policy_text)
                 conn = connect(default_db_path())
                 init_db(conn)
                 audit_event("classify.start", details={"run_id": run_id, "total": len(messages), "skipped_existing": skipped_existing, "fetched": original_total, "llm": args.llm})
@@ -409,7 +547,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         print(f"[classify] batch {done}/{total} ...")
                     elif event == "classify_batch_done":
                         print(f"[classify] done={info.get('classified',0)} errors={info.get('errors',0)} llm_calls={info.get('llm_calls',0)}")
-                result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id, progress=_progress)
+                result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id, progress=_progress, overrides=overrides)
                 conn.close()
 
             payload = {"ok": not result.get("interrupted"), "run_id": result["run_id"], "counts": result["counts"] , "skipped_existing": skipped_existing, "fetched": original_total, "interrupted": bool(result.get("interrupted"))}
@@ -553,6 +691,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             redacted = config_to_dict(cfg)
             _emit({"ok": True, "config_path": str(config_path), "config": redacted}, as_json=args.json)
             return 0
+
+        if args.command == "chat":
+            return _run_chat(args, config_path)
 
         if args.command == "version":
             _emit({"ok": True, "version": __version__}, as_json=args.json)

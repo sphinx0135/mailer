@@ -36,9 +36,15 @@ def compute_intended_action(
     tagging_mode: str,
     starred: bool = False,
     important: Optional[bool] = None,
+    overrides: Optional[dict[Category, IntendedAction]] = None,
 ) -> IntendedAction:
     if starred or important is True:
         return IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
+    if overrides and category in overrides:
+        action = overrides[category]
+        if category in NEVER_ARCHIVE and action == IntendedAction.TRASH:
+            return IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
+        return action
     if category in NEVER_ARCHIVE:
         return IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
     if category.value in set(cfg.behavior.auto_archive_categories):
@@ -110,6 +116,7 @@ def classify_messages(
     run_id: str | None = None,
     mode: str = "classify",
     progress=None,
+    overrides: Optional[dict[Category, IntendedAction]] = None,
 ) -> dict[str, Any]:
     run_id = run_id or str(uuid.uuid4())
     config_snapshot = config_to_dict(cfg)
@@ -146,7 +153,7 @@ def classify_messages(
                 model=None,
             )
             cls = apply_safety_overrides(msg, cls, cfg)
-            action = compute_intended_action(cfg, cls.category, tagging_mode=tagging_mode, starred=msg.starred, important=msg.important)
+            action = compute_intended_action(cfg, cls.category, tagging_mode=tagging_mode, starred=msg.starred, important=msg.important, overrides=overrides)
             upsert_message(conn, _message_row(msg, status=MessageStatus.CLASSIFIED, classification=cls, intended_action=action))
             decisions.append(Decision(message=msg, classification=cls, intended_action=action))
             counts["cache_hits"] += 1
@@ -182,7 +189,7 @@ def classify_messages(
                             model=cls.model or getattr(classifier, "model", None),
                         )
                     cls = apply_safety_overrides(msg, cls, cfg)
-                    action = compute_intended_action(cfg, cls.category, tagging_mode=tagging_mode, starred=msg.starred, important=msg.important)
+                    action = compute_intended_action(cfg, cls.category, tagging_mode=tagging_mode, starred=msg.starred, important=msg.important, overrides=overrides)
                     upsert_message(conn, _message_row(msg, status=MessageStatus.CLASSIFIED, classification=cls, intended_action=action))
                     decisions.append(Decision(message=msg, classification=cls, intended_action=action))
                     counts["classified"] += 1
@@ -232,6 +239,48 @@ def decision_to_dict(d: Decision) -> dict[str, Any]:
         "intended_action": d.intended_action.value,
         "reason": d.classification.reason,
     }
+
+
+def apply_chat_overrides(
+    conn,
+    *,
+    cfg: AppConfig,
+    overrides: dict[Category, IntendedAction],
+    tagging_mode: str = "folders",
+) -> dict[str, int]:
+    """Re-plan already-classified pending messages using chat action overrides.
+
+    Only affects status='classified' rows; never touches applied messages or
+    protected (starred/important) flags.
+    """
+    counts = {"updated": 0, "protected": 0, "matched": 0}
+    rows = conn.execute(
+        "SELECT * FROM messages WHERE provider=? AND account_id=? AND status='classified'",
+        (cfg.provider.type, cfg.provider.account_id),
+    ).fetchall()
+    for row in rows:
+        d = dict(row)
+        try:
+            cat = Category(d["category"]) if d.get("category") else Category.UNKNOWN
+        except Exception:
+            cat = Category.UNKNOWN
+        action = overrides.get(cat)
+        if action is None:
+            continue
+        counts["matched"] += 1
+        if d.get("starred") or d.get("important"):
+            counts["protected"] += 1
+            continue
+        if cat in NEVER_ARCHIVE and action == IntendedAction.TRASH:
+            counts["protected"] += 1
+            continue
+        conn.execute(
+            "UPDATE messages SET intended_action=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
+            (action.value, utc_now_iso(), cfg.provider.type, cfg.provider.account_id, d["message_id"]),
+        )
+        counts["updated"] += 1
+    conn.commit()
+    return counts
 
 
 def plan_apply(conn, *, cfg: AppConfig, limit: Optional[int] = None) -> list[dict[str, Any]]:

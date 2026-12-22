@@ -51,6 +51,7 @@ class DecisionSource(str, Enum):
 class IntendedAction(str, Enum):
     TAG_ONLY = "tag_only"
     TAG_AND_ARCHIVE = "tag_and_archive"
+    TRASH = "trash"
     NOOP = "noop"
 
 

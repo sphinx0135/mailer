@@ -235,6 +235,8 @@ class IMAPProvider(MailProvider):
             self._select(folder, readonly=False)
         before_location = f"{folder}:{msg.message_id}"
         before_tags: list[str] = []
+        if request.intended_action == IntendedAction.TRASH:
+            return ApplyActionResult(message_id=msg.message_id, ok=False, before_location=before_location, after_location=before_location, error="Trash action is not supported on IMAP; use archive or tag")
         if request.intended_action == IntendedAction.NOOP:
             return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=before_location, after_location=before_location, before_tags=before_tags, after_tags=before_tags)
         if request.intended_action != IntendedAction.TAG_AND_ARCHIVE or not request.destination_folder:

@@ -23,6 +23,8 @@ class FakeGmailClient:
         }
         self.modified = []
         self.batch_calls = []
+        self.trashed = []
+        self.untrashed = []
 
     def list_messages(self, **kwargs):
         return {"messages": [{"id": "m1"}]}
@@ -55,6 +57,16 @@ class FakeGmailClient:
         for mid in kwargs.get("message_ids", []) or []:
             self.modify_message_labels(user_id=kwargs.get("user_id"), message_id=mid, add_label_ids=kwargs.get("add_label_ids", []), remove_label_ids=kwargs.get("remove_label_ids", []))
         return {"ok": True}
+
+    def trash_message(self, **kwargs):
+        self.trashed.append(kwargs)
+        self.messages[kwargs["message_id"]]["labelIds"] = ["TRASH"]
+        return {"id": kwargs["message_id"], "labelIds": ["TRASH"]}
+
+    def untrash_message(self, **kwargs):
+        self.untrashed.append(kwargs)
+        self.messages[kwargs["message_id"]]["labelIds"] = ["INBOX", "UNREAD"]
+        return {"id": kwargs["message_id"], "labelIds": ["INBOX", "UNREAD"]}
 
 
 def test_gmail_contract_shape():
@@ -136,3 +148,28 @@ def test_gmail_apply_uses_batch_modify_when_available():
     assert "INBOX" in fake.batch_calls[0]["remove_label_ids"]
     assert "INBOX" not in fake.messages["m1"]["labelIds"]
     assert "UNREAD" in fake.messages["m1"]["labelIds"]
+
+
+def test_gmail_trash_is_soft_delete_and_reversible():
+    fake = FakeGmailClient()
+    provider = GmailProvider(GmailConfig(account_id="acct"), client=fake)
+    msg = NormalizedMessage(provider="gmail", account_id="acct", message_id="m1", subject="Promo", folder="INBOX", unread=True, headers={"X-Gmail-Label-Ids": "INBOX,UNREAD"})
+    req = ApplyActionRequest(message=msg, category="Promotions", intended_action=IntendedAction.TRASH)
+    res = provider.apply_action(req)
+    assert res.ok is True
+    assert res.after_location == "TRASH"
+    assert fake.trashed == [{"user_id": "me", "message_id": "m1"}]
+    assert fake.batch_calls == []
+    undo = provider.reverse_action({"message_id": "m1", "before_location": "INBOX", "after_location": "TRASH", "details": res.details})
+    assert undo.ok is True
+    assert fake.untrashed == [{"user_id": "me", "message_id": "m1"}]
+
+
+def test_gmail_refuses_to_trash_starred_message():
+    fake = FakeGmailClient()
+    provider = GmailProvider(GmailConfig(account_id="acct"), client=fake)
+    msg = NormalizedMessage(provider="gmail", account_id="acct", message_id="m1", subject="Promo", folder="INBOX", unread=True, starred=True, headers={"X-Gmail-Label-Ids": "INBOX,UNREAD,STARRED"})
+    req = ApplyActionRequest(message=msg, category="Promotions", intended_action=IntendedAction.TRASH)
+    res = provider.apply_action(req)
+    assert res.ok is False
+    assert fake.trashed == []

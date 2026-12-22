@@ -11,7 +11,7 @@ from .base import Classifier, LLMResponse
 from .parser import parse_classification_response
 
 
-def _build_prompt(messages: Sequence[NormalizedMessage]) -> list[dict[str, str]]:
+def _build_prompt(messages: Sequence[NormalizedMessage], policy_text: str = "") -> list[dict[str, str]]:
     items = []
     for m in messages:
         items.append(
@@ -31,6 +31,8 @@ def _build_prompt(messages: Sequence[NormalizedMessage]) -> list[dict[str, str]]
         "Return JSON only: {\"results\":[{\"id\":\"...\",\"category\":\"...\",\"confidence\":0.0,\"reason\":\"...\"}]}. "
         f"Category must be one of: {[c.value for c in Category]}."
     )
+    if policy_text:
+        system = system + "\n" + policy_text
     user = "Classify these messages:\n" + json.dumps(items, ensure_ascii=False)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
@@ -38,15 +40,16 @@ def _build_prompt(messages: Sequence[NormalizedMessage]) -> list[dict[str, str]]
 class OpenAICompatibleClassifier(Classifier):
     name = "openai_compatible"
 
-    def __init__(self, config: LLMConfig):
+    def __init__(self, config: LLMConfig, *, policy_text: str = ""):
         self.config = config
+        self.policy_text = policy_text
 
     def classify_batch(self, messages: Sequence[NormalizedMessage]) -> LLMResponse:
         url = self.config.base_url.rstrip("/") + "/chat/completions"
         payload = {
             "model": self.config.model,
             "temperature": self.config.temperature,
-            "messages": _build_prompt(messages),
+            "messages": _build_prompt(messages, self.policy_text),
         }
         body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}

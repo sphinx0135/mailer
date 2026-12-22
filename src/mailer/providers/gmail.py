@@ -153,17 +153,35 @@ class GmailProvider:
         # Build plans and batch by identical label mutation to reduce quota usage.
         planned = []
         for req in requests:
+            if req.intended_action == IntendedAction.TRASH:
+                planned.append({'req': req, 'trash': True})
+                continue
             add_ids, remove_ids, before, after, after_loc, label_name = self._plan_label_change(req)
             planned.append({
-                'req': req, 'add': add_ids, 'remove': remove_ids, 'before': before, 'after': after,
+                'req': req, 'trash': False, 'add': add_ids, 'remove': remove_ids, 'before': before, 'after': after,
                 'after_loc': after_loc, 'label_name': label_name,
             })
         results: list[ApplyActionResult | None] = [None] * len(planned)
         groups: dict[tuple[tuple[str,...], tuple[str,...]], list[int]] = {}
         for i, p in enumerate(planned):
+            msg = p['req'].message
+            if p.get('trash'):
+                # Soft-delete to Gmail Trash, never permanent delete; skip protected flags.
+                if msg.starred or msg.important is True:
+                    results[i] = ApplyActionResult(message_id=msg.message_id, ok=False, before_location=msg.folder, after_location=msg.folder, error="Refusing to trash starred/important message")
+                    continue
+                try:
+                    client.trash_message(user_id=self.config.user_id, message_id=msg.message_id)
+                    results[i] = ApplyActionResult(
+                        message_id=msg.message_id, ok=True, before_location=msg.folder, after_location="TRASH",
+                        before_tags=[], after_tags=[],
+                        details={"intended_action": IntendedAction.TRASH.value, "trashed": True},
+                    )
+                except Exception as e:
+                    results[i] = ApplyActionResult(message_id=msg.message_id, ok=False, before_location=msg.folder, after_location=msg.folder, error=f"{type(e).__name__}: {e}")
+                continue
             key = (tuple(sorted(p['add'])), tuple(sorted(p['remove'])))
             if not p['add'] and not p['remove']:
-                msg = p['req'].message
                 results[i] = ApplyActionResult(message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=msg.folder, before_tags=p['before'], after_tags=p['after'])
                 continue
             groups.setdefault(key, []).append(i)
@@ -209,7 +227,17 @@ class GmailProvider:
 
     def reverse_action(self, action_log_entry: dict) -> ApplyActionResult:
         client = self._require_client()
+        msg_id = str(action_log_entry.get("message_id") or "")
         details = action_log_entry.get("details") if isinstance(action_log_entry.get("details"), dict) else {}
+        if details.get("trashed"):
+            try:
+                client.untrash_message(user_id=self.config.user_id, message_id=msg_id)
+            except Exception as e:
+                return ApplyActionResult(message_id=msg_id, ok=False, error=f"{type(e).__name__}: {e}")
+            return ApplyActionResult(
+                message_id=msg_id, ok=True, before_location="TRASH", after_location=action_log_entry.get("before_location"),
+                before_tags=[], after_tags=[], details={"untrashed": True},
+            )
         add_back = [str(x) for x in (details.get("removed_label_ids") or [])]
         remove_again = [str(x) for x in (details.get("added_label_ids") or [])]
         # Never touch UNREAD on undo.
@@ -234,7 +262,7 @@ class GmailProvider:
             supports_batch_mutation=True,
             has_stable_message_ids=True,
             tagging_mode="native_tags",
-            notes=["Gmail adapter skeleton (Phase 7). OAuth/BYO credentials wiring pending."],
+            notes=["Gmail adapter: batchModify for label deltas, trash/untrash (soft delete)."],
         )
 
 
@@ -325,6 +353,12 @@ class _GoogleApiGmailClient:
             body = {"ids": chunk, "addLabelIds": add_label_ids, "removeLabelIds": remove_label_ids}
             self._exec(self.service.users().messages().batchModify(userId=user_id, body=body))
         return {"ok": True}
+
+    def trash_message(self, *, user_id: str, message_id: str):
+        return self._exec(self.service.users().messages().trash(userId=user_id, id=message_id))
+
+    def untrash_message(self, *, user_id: str, message_id: str):
+        return self._exec(self.service.users().messages().untrash(userId=user_id, id=message_id))
 
 
 def build_gmail_api_client(config: GmailConfig):

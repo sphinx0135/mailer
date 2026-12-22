@@ -104,6 +104,8 @@ class GraphProvider:
         cat_name = f"AI/{request.category}" if request.category else None
         before_loc = msg.folder or self.config.inbox_folder
         after_loc = before_loc
+        if request.intended_action == IntendedAction.TRASH:
+            return ApplyActionResult(message_id=msg.message_id, ok=False, before_location=before_loc, after_location=before_loc, error="Trash action is not supported on Graph yet; use archive or tag")
         if request.intended_action in {IntendedAction.TAG_ONLY, IntendedAction.TAG_AND_ARCHIVE} and cat_name and cat_name not in categories:
             categories.append(cat_name)
         if request.intended_action == IntendedAction.TAG_AND_ARCHIVE:

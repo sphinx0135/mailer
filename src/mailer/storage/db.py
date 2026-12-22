@@ -290,7 +290,7 @@ def upsert_sender_rule(
 def list_pending_actions(conn: sqlite3.Connection, provider: str, account_id: str, *, limit: Optional[int] = None) -> list[dict[str, Any]]:
     sql = """
         SELECT * FROM messages
-        WHERE provider=? AND account_id=? AND status='classified' AND intended_action IN ('tag_only','tag_and_archive')
+        WHERE provider=? AND account_id=? AND status='classified' AND intended_action IN ('tag_only','tag_and_archive','trash')
         ORDER BY updated_at DESC
     """
     params: list[Any] = [provider, account_id]
