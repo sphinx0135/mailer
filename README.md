@@ -5,6 +5,7 @@ Mailer is a spec-driven CLI for inbox triage. It classifies messages, shows you 
 ## Features
 
 - **Inbox classification**: categorize messages (rules/cache/LLM) and store decisions locally.
+- **Chat/agent mode**: plain terminal REPL (`mailer chat`) where plain text sets triage policy and slash commands give exact control; the LLM classifies only and never writes replies.
 - **Safe apply flow**: dry-run/review first, then apply with explicit confirmation.
 - **Undo/audit trail**: applied actions are recorded locally so runs can be inspected and undone.
 - **Provider support**:
@@ -17,10 +18,8 @@ Mailer is a spec-driven CLI for inbox triage. It classifies messages, shows you 
 
 1. **Connect/read** messages from a provider (or fixture input for dry runs).
 2. **Classify** each message using sender rules/cache and an LLM when needed.
-3. **Plan** intended actions (tag/archive/no-op) without changing the mailbox.
-4. **Review** the plan/report (
-eview, 
-eport, explain).
+3. **Plan** intended actions (tag/archive/trash/no-op) without changing the mailbox.
+4. **Review** the plan/report (`review`, `report`, `explain`).
 5. **Apply** only after confirmation (--confirm-apply or typing APPLY).
 6. **Undo** a run if needed using the recorded action log.
 
@@ -124,7 +123,8 @@ python -m pip install -e .[graph]
 - Apply requires explicit confirmation.
 - Dry-run modes do not mutate your mailbox.
 - Do not commit secrets, OAuth tokens, message content, or local DB/state files.
-- Gmail integration is designed for minimal scope (gmail.modify) and batch-friendly label actions.
+- Routine triage tags, archives, and can move low-value mail to provider Trash (soft delete, reversible with undo). `mailer trash clean` (or `/clean-trash`) permanently empties Trash and requires typing `DELETE` to confirm; it cannot be undone.
+- Gmail uses the full `https://mail.google.com/` OAuth scope so `trash clean` can call `messages.delete`, plus batch-friendly label actions.
 
 ## Status
 

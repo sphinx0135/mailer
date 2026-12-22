@@ -120,3 +120,76 @@ def test_chat_cli_repl_smoke(tmp_path):
     assert "pending message(s) updated" in out
     assert "Gmail Trash is soft-delete" in out
     assert "Session policy cleared" in out
+
+
+def test_cli_trash_clean_requires_confirmation_and_runs_with_flag(monkeypatch, tmp_path, capsys):
+    from mailer import cli
+    from mailer.core.config import default_config_path
+    from mailer.providers.gmail import GmailConfig, GmailProvider
+
+    class FakeTrashClient:
+        def __init__(self):
+            self.deleted = []
+
+        def list_messages(self, **kwargs):
+            return {"messages": [{"id": "m1"}]}
+
+        def delete_message_permanently(self, **kwargs):
+            self.deleted.append(kwargs)
+            return {"ok": True}
+
+    fake = FakeTrashClient()
+    cfg = AppConfig()
+    cfg.provider.type = "gmail"
+    cfg.provider.account_id = "acct"
+    cfg.provider.gmail_credentials_file = str(tmp_path / "creds.json")
+    cfg.provider.gmail_token_file = str(tmp_path / "token.json")
+    monkeypatch.setattr(cli, "_load_or_init_config", lambda _p: cfg)
+    monkeypatch.setattr(cli, "_make_provider", lambda c: GmailProvider(GmailConfig(account_id="acct"), client=fake))
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["--json", "trash", "clean", "--confirm-delete", "--older-than", "7"])
+    assert cli._clean_trash(args, default_config_path()) == 0
+    assert fake.deleted == [{"user_id": "me", "message_id": "m1"}]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["deleted"] == 1
+
+    args2 = parser.parse_args(["--json", "trash", "clean"])
+    assert cli._clean_trash(args2, default_config_path()) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_chat_clean_trash_requires_typed_delete(monkeypatch, tmp_path, capsys):
+    from mailer import cli
+    from mailer.core.config import default_config_path
+    from mailer.providers.gmail import GmailConfig, GmailProvider
+
+    class FakeTrashClient:
+        def __init__(self):
+            self.deleted = []
+
+        def list_messages(self, **kwargs):
+            return {"messages": [{"id": "m1"}]}
+
+        def delete_message_permanently(self, **kwargs):
+            self.deleted.append(kwargs)
+            return {"ok": True}
+
+    fake = FakeTrashClient()
+    cfg = AppConfig()
+    cfg.provider.type = "gmail"
+    monkeypatch.setattr(cli, "_load_or_init_config", lambda _p: cfg)
+    monkeypatch.setattr(cli, "_make_provider", lambda c: GmailProvider(GmailConfig(), client=fake))
+    clean_args = cli._parse_clean_trash_args("older-than 30 limit 5")
+    assert clean_args.older_than == 30
+    assert clean_args.limit == 5
+
+    monkeypatch.setattr("builtins.input", lambda _p: "NOPE")
+    assert cli._clean_trash(clean_args, default_config_path(), always_prompt=True) == 0
+    assert fake.deleted == []
+    capsys.readouterr()
+
+    monkeypatch.setattr("builtins.input", lambda _p: "DELETE")
+    assert cli._clean_trash(clean_args, default_config_path(), always_prompt=True) == 0
+    assert fake.deleted == [{"user_id": "me", "message_id": "m1"}]

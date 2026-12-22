@@ -95,6 +95,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat = sub.add_parser("chat", help="Interactive triage chat/agent REPL.", parents=[common])
     p_chat.add_argument("--limit", type=int, default=None, help="Max messages per /classify.")
     p_chat.add_argument("--llm", choices=["mock", "openai_compatible", "ollama_external"], default="mock", help="Classifier backend for /classify.")
+    p_trash = sub.add_parser("trash", help="Manage provider Trash.", parents=[common])
+    trash_sub = p_trash.add_subparsers(dest="trash_command")
+    p_trash_clean = trash_sub.add_parser("clean", help="Permanently delete messages already in Trash.", parents=[common])
+    p_trash_clean.add_argument("--older-than", type=int, default=None, metavar="DAYS", help="Only delete Trash items older than DAYS.")
+    p_trash_clean.add_argument("--sender", default=None, help="Only delete Trash items from this sender.")
+    p_trash_clean.add_argument("--limit", type=int, default=None, help="Max Trash items to delete.")
+    p_trash_clean.add_argument("--confirm-delete", action="store_true", help="Confirm permanent deletion without an interactive prompt.")
 
     return parser
 
@@ -207,6 +214,53 @@ class _ManagedRuntimeSession:
         return False
 
 
+def _clean_trash(args: argparse.Namespace, config_path: Path, *, always_prompt: bool = False) -> int:
+    cfg = _load_or_init_config(config_path)
+    provider = _make_provider(cfg)
+    provider.authenticate()
+    try:
+        caps = provider.declare_capabilities()
+        if not caps.supports_permanent_delete or not hasattr(provider, "list_trash_ids") or not hasattr(provider, "empty_trash"):
+            _emit({"ok": False, "error": f"Permanent Trash cleaning is not supported by {cfg.provider.type}"}, as_json=args.json)
+            return 2
+        older_than = getattr(args, "older_than", None)
+        sender = getattr(args, "sender", None)
+        limit = getattr(args, "limit", None)
+        preview = provider.list_trash_ids(older_than_days=older_than, sender=sender, limit=limit)
+        if not preview:
+            _emit({"ok": True, "preview": 0, "deleted": 0, "errors": []}, as_json=args.json)
+            if not args.json:
+                print("Trash is empty (no matching messages).")
+            return 0
+        if not args.json:
+            print(f"Permanent deletion preview: {len(preview)} message(s) in Trash (cannot be undone).")
+        if not getattr(args, "confirm_delete", False):
+            if not always_prompt and not sys.stdin.isatty():
+                _emit({"ok": False, "error": "Permanent delete requires interactive confirmation or --confirm-delete", "preview": len(preview)}, as_json=args.json)
+                return 2
+            try:
+                confirm = input("Type DELETE to permanently empty Trash: ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 130
+            if confirm.strip() != "DELETE":
+                if not args.json:
+                    print("Cancelled.")
+                return 0
+        audit_event("trash.clean.start", details={"preview": len(preview), "older_than_days": older_than, "limit": limit})
+        result = provider.empty_trash(older_than_days=older_than, sender=sender, limit=limit)
+    finally:
+        try:
+            provider.close()
+        except Exception:
+            pass
+    ok = bool(result.get("ok"))
+    audit_event("trash.clean.result", ok=ok, details={"deleted": result.get("deleted", 0), "errors": len(result.get("errors", []))})
+    payload = {"ok": ok, "preview": len(preview), "deleted": result.get("deleted", 0), "errors": result.get("errors", [])}
+    _emit(payload, as_json=args.json)
+    return 0 if ok else 3
+
+
 _CHAT_HELP = """\
 Commands:
   <plain text>            Add a triage instruction/policy for /classify (no reply writing)
@@ -216,6 +270,8 @@ Commands:
   /apply                  Apply pending actions (requires typing APPLY to confirm)
   /undo <run_id>          Undo a previous apply run
   /trash <category>       Mark category for Gmail Trash (soft delete, reversible)
+  /clean-trash [opts]     Permanently empty Trash (type DELETE to confirm; irreversible)
+                          opts: older-than <days>, from <sender>, limit <n>
   /archive <category>     Mark category for tag + archive
   /tag <category>         Mark category for tag only
   /keep <category>        Skip category
@@ -224,6 +280,34 @@ Commands:
   /help                   Show this help
   /exit                   Quit
 """
+
+
+def _parse_clean_trash_args(text: str) -> argparse.Namespace:
+    ns = argparse.Namespace(
+        older_than=None, sender=None, limit=None, confirm_delete=False,
+        json=False, plain=True, quiet=False, verbose=False, no_color=True,
+    )
+    tokens = text.split()
+    i = 0
+    while i < len(tokens):
+        key = tokens[i].lower()
+        if key in {"older-than", "limit", "from", "sender"}:
+            if i + 1 >= len(tokens):
+                raise ValueError(f"Missing value for {key}")
+            value = tokens[i + 1]
+            try:
+                if key == "older-than":
+                    ns.older_than = int(value)
+                elif key == "limit":
+                    ns.limit = int(value)
+                else:
+                    ns.sender = value
+            except ValueError:
+                raise ValueError(f"Invalid value for {key}: {value}")
+            i += 2
+        else:
+            raise ValueError("Usage: /clean-trash [older-than <days>] [from <sender>] [limit <n>]")
+    return ns
 
 
 def _run_chat(args: argparse.Namespace, config_path: Path) -> int:
@@ -288,6 +372,20 @@ def _run_chat(args: argparse.Namespace, config_path: Path) -> int:
             )
             if action.value == "trash":
                 print("Gmail Trash is soft-delete (reversible with /undo); run /review then /apply.")
+            continue
+        if kind == "clean_trash":
+            try:
+                clean_args = _parse_clean_trash_args(cmd.arg)
+            except ValueError as e:
+                print(str(e))
+                continue
+            try:
+                rc = _clean_trash(clean_args, config_path, always_prompt=True)
+            except ConfigError as e:
+                print(f"Config error: {e}")
+                continue
+            if rc == 130:
+                return 130
             continue
         if kind == "unknown":
             print(f"Unknown command: {cmd.arg} (type /help)")
@@ -694,6 +792,12 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
 
         if args.command == "chat":
             return _run_chat(args, config_path)
+
+        if args.command == "trash":
+            if args.trash_command == "clean":
+                return _clean_trash(args, config_path)
+            print("Usage: mailer trash clean [--older-than DAYS] [--sender S] [--limit N] [--confirm-delete]")
+            return 2
 
         if args.command == "version":
             _emit({"ok": True, "version": __version__}, as_json=args.json)

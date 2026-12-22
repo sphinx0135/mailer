@@ -15,6 +15,8 @@ class ProviderCapabilities:
     supports_server_preview: bool = False
     supports_importance_flag: bool = False
     supports_batch_mutation: bool = False
+    supports_trash: bool = False
+    supports_permanent_delete: bool = False
     has_stable_message_ids: bool = True
     tagging_mode: str = "unknown"  # native_tags | keywords | folders | record_only
     notes: list[str] = field(default_factory=list)

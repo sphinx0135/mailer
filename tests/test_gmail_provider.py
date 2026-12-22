@@ -25,8 +25,14 @@ class FakeGmailClient:
         self.batch_calls = []
         self.trashed = []
         self.untrashed = []
+        self.deleted = []
+        self.list_calls = []
 
     def list_messages(self, **kwargs):
+        self.list_calls.append(kwargs)
+        q = kwargs.get("q") or ""
+        if "in:trash" in q:
+            return {"messages": [{"id": mid} for mid in self.messages if mid != "m1" or "TRASH" in self.messages[mid]["labelIds"]]}
         return {"messages": [{"id": "m1"}]}
 
     def get_message_metadata(self, **kwargs):
@@ -67,6 +73,11 @@ class FakeGmailClient:
         self.untrashed.append(kwargs)
         self.messages[kwargs["message_id"]]["labelIds"] = ["INBOX", "UNREAD"]
         return {"id": kwargs["message_id"], "labelIds": ["INBOX", "UNREAD"]}
+
+    def delete_message_permanently(self, **kwargs):
+        self.deleted.append(kwargs)
+        self.messages.pop(kwargs["message_id"], None)
+        return {"ok": True}
 
 
 def test_gmail_contract_shape():
@@ -173,3 +184,28 @@ def test_gmail_refuses_to_trash_starred_message():
     res = provider.apply_action(req)
     assert res.ok is False
     assert fake.trashed == []
+
+
+def test_gmail_default_scope_allows_permanent_delete():
+    assert GmailConfig().scopes == ("https://mail.google.com/",)
+    provider = GmailProvider(GmailConfig(), client=FakeGmailClient())
+    caps = provider.declare_capabilities()
+    assert caps.supports_trash is True
+    assert caps.supports_permanent_delete is True
+
+
+def test_gmail_list_and_empty_trash():
+    fake = FakeGmailClient()
+    provider = GmailProvider(GmailConfig(account_id="acct"), client=fake)
+    msg = NormalizedMessage(provider="gmail", account_id="acct", message_id="m1", subject="Promo", folder="INBOX", unread=True, headers={"X-Gmail-Label-Ids": "INBOX,UNREAD"})
+    res = provider.apply_action(ApplyActionRequest(message=msg, category="Promotions", intended_action=IntendedAction.TRASH))
+    assert res.ok is True
+
+    ids = provider.list_trash_ids(older_than_days=30, sender="noreply@shop.example", limit=10)
+    assert ids == ["m1"]
+    assert fake.list_calls[-1]["q"] == "in:trash older_than:30d from:noreply@shop.example"
+
+    out = provider.empty_trash(older_than_days=30, sender="noreply@shop.example", limit=10)
+    assert out == {"ok": True, "deleted": 1, "errors": []}
+    assert fake.deleted == [{"user_id": "me", "message_id": "m1"}]
+    assert provider.list_trash_ids() == []

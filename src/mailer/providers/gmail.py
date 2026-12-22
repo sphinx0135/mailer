@@ -26,7 +26,7 @@ class GmailConfig:
     inbox_label: str = "INBOX"
     archive_remove_inbox: bool = True
     user_id: str = "me"
-    scopes: tuple[str, ...] = ("https://www.googleapis.com/auth/gmail.modify",)
+    scopes: tuple[str, ...] = ("https://mail.google.com/",)
 
 
 class GmailProvider:
@@ -34,7 +34,7 @@ class GmailProvider:
 
     Design notes:
     - Uses injected client for tests; real Google API client wiring is added later.
-    - Never requests scopes beyond gmail.modify.
+    - Requests full https://mail.google.com/ scope to support confirmed permanent Trash cleaning.
     - Archive means remove INBOX label; never remove UNREAD.
     """
 
@@ -251,6 +251,41 @@ class GmailProvider:
         after_loc = action_log_entry.get("before_location")
         return ApplyActionResult(message_id=msg_id, ok=True, before_location=before_loc, after_location=after_loc, before_tags=[], after_tags=[], details={"restored_label_ids": add_back, "removed_label_ids": remove_again})
 
+    def list_trash_ids(
+        self,
+        *,
+        older_than_days: Optional[int] = None,
+        sender: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[str]:
+        client = self._require_client()
+        q = "in:trash"
+        if older_than_days is not None:
+            q += f" older_than:{older_than_days}d"
+        if sender:
+            q += f" from:{sender}"
+        resp = client.list_messages(user_id=self.config.user_id, q=q, max_results=limit)
+        return [m["id"] for m in resp.get("messages", []) if isinstance(m, dict) and m.get("id")]
+
+    def empty_trash(
+        self,
+        *,
+        older_than_days: Optional[int] = None,
+        sender: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> dict[str, object]:
+        client = self._require_client()
+        ids = self.list_trash_ids(older_than_days=older_than_days, sender=sender, limit=limit)
+        deleted: list[str] = []
+        errors: list[dict[str, str]] = []
+        for mid in ids:
+            try:
+                client.delete_message_permanently(user_id=self.config.user_id, message_id=mid)
+                deleted.append(mid)
+            except Exception as e:
+                errors.append({"message_id": mid, "error": f"{type(e).__name__}: {e}"})
+        return {"ok": not errors, "deleted": len(deleted), "errors": errors}
+
     def declare_capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
             provider=self.provider_name,
@@ -260,9 +295,11 @@ class GmailProvider:
             supports_server_preview=True,
             supports_importance_flag=True,
             supports_batch_mutation=True,
+            supports_trash=True,
+            supports_permanent_delete=True,
             has_stable_message_ids=True,
             tagging_mode="native_tags",
-            notes=["Gmail adapter: batchModify for label deltas, trash/untrash (soft delete)."],
+            notes=["Gmail adapter: batchModify for label deltas, trash/untrash (soft delete), confirmed empty_trash (permanent)."],
         )
 
 
@@ -359,6 +396,9 @@ class _GoogleApiGmailClient:
 
     def untrash_message(self, *, user_id: str, message_id: str):
         return self._exec(self.service.users().messages().untrash(userId=user_id, id=message_id))
+
+    def delete_message_permanently(self, *, user_id: str, message_id: str):
+        return self._exec(self.service.users().messages().delete(userId=user_id, id=message_id))
 
 
 def build_gmail_api_client(config: GmailConfig):

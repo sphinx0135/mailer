@@ -104,6 +104,8 @@ def parse_chat_input(line: str) -> ChatCommand:
         return ChatCommand("undo", arg)
     if cmd == "/instruction":
         return ChatCommand("instruction", arg)
+    if cmd == "/clean-trash":
+        return ChatCommand("clean_trash", arg)
     if cmd.lstrip("/") in ACTION_WORDS:
         return ChatCommand("set_action", f"{cmd.lstrip('/')} {arg}".strip())
     return ChatCommand("unknown", raw)
