@@ -1,4 +1,4 @@
-from mailer.core.contracts import ApplyActionRequest, TargetFilter
+﻿from mailer.core.contracts import ApplyActionRequest, TargetFilter
 from mailer.core.models import IntendedAction, NormalizedMessage
 from mailer.providers.gmail import GmailConfig, GmailProvider
 from tests.contracts.provider_contract import assert_provider_contract_shape
@@ -182,7 +182,9 @@ def test_gmail_refuses_to_trash_starred_message():
     msg = NormalizedMessage(provider="gmail", account_id="acct", message_id="m1", subject="Promo", folder="INBOX", unread=True, starred=True, headers={"X-Gmail-Label-Ids": "INBOX,UNREAD,STARRED"})
     req = ApplyActionRequest(message=msg, category="Promotions", intended_action=IntendedAction.TRASH)
     res = provider.apply_action(req)
-    assert res.ok is False
+    assert res.ok is True
+    assert res.skipped is True
+    assert res.reason == "refused: protected"
     assert fake.trashed == []
 
 
@@ -209,3 +211,4 @@ def test_gmail_list_and_empty_trash():
     assert out == {"ok": True, "deleted": 1, "errors": []}
     assert fake.deleted == [{"user_id": "me", "message_id": "m1"}]
     assert provider.list_trash_ids() == []
+

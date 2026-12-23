@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import json
 import uuid
@@ -17,8 +17,8 @@ from .models import (
     IntendedAction,
     MessageStatus,
     NormalizedMessage,
-    NEVER_ARCHIVE,
 )
+from .safety import is_move_protected
 
 
 def _is_bulk_signal(msg: NormalizedMessage) -> bool:
@@ -38,15 +38,23 @@ def compute_intended_action(
     important: Optional[bool] = None,
     overrides: Optional[dict[Category, IntendedAction]] = None,
 ) -> IntendedAction:
-    if starred or important is True:
-        return IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
+    tag_fallback = IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
+    msg = NormalizedMessage(
+        provider="",
+        account_id="",
+        message_id="",
+        subject="",
+        starred=starred,
+        important=important,
+    )
+    protected = is_move_protected(msg, category=category)
     if overrides and category in overrides:
         action = overrides[category]
-        if category in NEVER_ARCHIVE and action == IntendedAction.TRASH:
-            return IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
+        if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and protected:
+            return tag_fallback
         return action
-    if category in NEVER_ARCHIVE:
-        return IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
+    if protected:
+        return tag_fallback
     if category.value in set(cfg.behavior.auto_archive_categories):
         # On folder-fallback accounts, only archive-eligible categories may move.
         if tagging_mode == "folders" and category not in {Category.RECEIPTS, Category.NOTIFICATIONS, Category.NEWSLETTERS, Category.PROMOTIONS, Category.SOCIAL}:
@@ -268,10 +276,15 @@ def apply_chat_overrides(
         if action is None:
             continue
         counts["matched"] += 1
-        if d.get("starred") or d.get("important"):
-            counts["protected"] += 1
-            continue
-        if cat in NEVER_ARCHIVE and action == IntendedAction.TRASH:
+        msg = NormalizedMessage(
+            provider=str(d.get("provider") or cfg.provider.type),
+            account_id=str(d.get("account_id") or cfg.provider.account_id),
+            message_id=str(d.get("message_id") or ""),
+            subject=str(d.get("subject") or ""),
+            starred=bool(d.get("starred")),
+            important=None if d.get("important") is None else bool(d.get("important")),
+        )
+        if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=cat):
             counts["protected"] += 1
             continue
         conn.execute(
@@ -327,7 +340,7 @@ def apply_planned_actions(
             raise ValueError(f'run_id belongs to a different account: {run.get("provider")}:{run.get("account_id")}')
 
     already = {a["message_id"] for a in list_actions_for_run(conn, run_id) if a.get("action_type") == "apply"}
-    counts = {"planned": len(plan), "applied": 0, "skipped": 0, "errors": 0}
+    counts = {"planned": len(plan), "applied": 0, "skipped": 0, "errors": 0, "refused": 0}
     # Folder fallback: ensure destinations exist before mutating.
     cats = sorted({p["category"] for p in plan if p.get("destination_folder") and p.get("category")})
     if cats and hasattr(provider, "ensure_tag_destinations"):
@@ -385,6 +398,15 @@ def apply_planned_actions(
             counts["errors"] += 1
             conn.commit()
             status = "error"
+        elif getattr(result, "skipped", False) or getattr(result, "reason", None):
+            details = {"intended_action": action.value, "category": rowd.get("category"), "source_uid": msg.message_id, "source_folder": msg.folder, "uidvalidity": msg.uidvalidity, "reason": result.reason}
+            if getattr(result, "details", None):
+                details.update(result.details)
+            record_action(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, message_id=message_id, action_type="refused", before_location=result.before_location, after_location=result.after_location, before_tags=result.before_tags, after_tags=result.after_tags, details=details)
+            conn.execute("UPDATE messages SET error_text=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?", (str(result.reason or "refused")[:500], utc_now_iso(), cfg.provider.type, cfg.provider.account_id, message_id))
+            counts["refused"] += 1
+            conn.commit()
+            status = "refused"
         else:
             details = {"intended_action": action.value, "category": rowd.get("category"), "source_uid": msg.message_id, "source_folder": msg.folder, "uidvalidity": msg.uidvalidity}
             if getattr(result, "details", None):
@@ -537,3 +559,5 @@ def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:
     finish_run(conn, run_id=undo_run_id, counts=counts)
     conn.commit()
     return {"run_id": undo_run_id, "target_run_id": run_id, "counts": counts}
+
+

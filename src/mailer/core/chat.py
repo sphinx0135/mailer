@@ -1,9 +1,10 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .models import Category, IntendedAction
+from .models import Category, IntendedAction, NormalizedMessage
+from .safety import is_move_protected
 
 CATEGORY_ALIASES: dict[str, Category] = {
     "needs-action": Category.NEEDS_ACTION,
@@ -124,3 +125,4 @@ def parse_action_command(arg: str) -> tuple[IntendedAction, Category]:
     if cat is None:
         raise ValueError(f"Unknown category: {parts[1]}")
     return action, cat
+

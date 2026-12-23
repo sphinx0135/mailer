@@ -11,6 +11,7 @@ from ..core.contracts import (
     TargetFilter,
 )
 from ..core.models import IntendedAction, NormalizedMessage
+from ..core.safety import is_move_protected
 from .retry import retry_call
 
 
@@ -166,9 +167,14 @@ class GmailProvider:
         for i, p in enumerate(planned):
             msg = p['req'].message
             if p.get('trash'):
-                # Soft-delete to Gmail Trash, never permanent delete; skip protected flags.
-                if msg.starred or msg.important is True:
-                    results[i] = ApplyActionResult(message_id=msg.message_id, ok=False, before_location=msg.folder, after_location=msg.folder, error="Refusing to trash starred/important message")
+                # Soft-delete to Gmail Trash, never permanent delete; skip protected flags/categories.
+                category = p['req'].category
+                if is_move_protected(msg, category=category):
+                    results[i] = ApplyActionResult(
+                        message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=msg.folder,
+                        before_tags=[], after_tags=[], skipped=True, reason="refused: protected",
+                        details={"intended_action": IntendedAction.TRASH.value, "refused": "protected"},
+                    )
                     continue
                 try:
                     client.trash_message(user_id=self.config.user_id, message_id=msg.message_id)

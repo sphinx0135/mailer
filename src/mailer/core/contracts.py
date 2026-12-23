@@ -54,6 +54,8 @@ class ApplyActionResult:
     before_tags: list[str] = field(default_factory=list)
     after_tags: list[str] = field(default_factory=list)
     error: Optional[str] = None
+    skipped: bool = False
+    reason: Optional[str] = None
     details: dict[str, object] = field(default_factory=dict)
 
 
