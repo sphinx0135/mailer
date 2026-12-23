@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -43,6 +44,40 @@ ACTION_WORDS: dict[str, IntendedAction] = {
 class ChatCommand:
     kind: str
     arg: str = ""
+
+
+@dataclass(slots=True)
+class OverrideFilters:
+    category: Category
+    from_text: Optional[str] = None
+    subject: Optional[str] = None
+    newer_than_days: Optional[int] = None
+    older_than_days: Optional[int] = None
+    limit: Optional[int] = None
+
+    @property
+    def is_filtered(self) -> bool:
+        return any(v is not None for v in (self.from_text, self.subject, self.newer_than_days, self.older_than_days, self.limit))
+
+    def as_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {}
+        if self.from_text is not None:
+            out["from"] = self.from_text
+        if self.subject is not None:
+            out["subject"] = self.subject
+        if self.newer_than_days is not None:
+            out["newer_than_days"] = self.newer_than_days
+        if self.older_than_days is not None:
+            out["older_than_days"] = self.older_than_days
+        if self.limit is not None:
+            out["limit"] = self.limit
+        return out
+
+    def describe(self) -> str:
+        parts = [f"category={self.category.value}"]
+        for k, v in self.as_dict().items():
+            parts.append(f"{k}={v!r}")
+        return ", ".join(parts)
 
 
 @dataclass
@@ -112,17 +147,66 @@ def parse_chat_input(line: str) -> ChatCommand:
     return ChatCommand("unknown", raw)
 
 
-def parse_action_command(arg: str) -> tuple[IntendedAction, Category]:
-    parts = arg.split(None, 1)
-    if not parts:
-        raise ValueError("Usage: /trash|/archive|/tag|/keep <category>")
-    action = ACTION_WORDS.get(parts[0].lower())
-    if action is None:
-        raise ValueError(f"Unknown action: {parts[0]}")
-    if len(parts) < 2:
-        raise ValueError("Missing category. Example: /trash promos")
-    cat = resolve_category(parts[1])
-    if cat is None:
-        raise ValueError(f"Unknown category: {parts[1]}")
-    return action, cat
+def _tokenize_action_args(arg: str) -> list[str]:
+    try:
+        return shlex.split(arg)
+    except ValueError as e:
+        raise ValueError(f"Invalid arguments: {e}. Usage: /trash|/archive|/tag|/keep <category> [from:<text>] [subject:<text>] [newer-than:<days>] [older-than:<days>] [limit:<n>]") from e
 
+
+def _parse_positive_int(name: str, raw: str) -> int:
+    try:
+        n = int(raw)
+    except ValueError as e:
+        raise ValueError(f"Invalid {name} value {raw!r}: expected an integer") from e
+    if n < 0:
+        raise ValueError(f"Invalid {name} value {raw!r}: must be >= 0")
+    return n
+
+
+def parse_action_command(arg: str) -> tuple[IntendedAction, OverrideFilters]:
+    tokens = _tokenize_action_args(arg)
+    if not tokens:
+        raise ValueError("Usage: /trash|/archive|/tag|/keep <category> [from:<text>] [subject:<text>] [newer-than:<days>] [older-than:<days>] [limit:<n>]")
+    action = ACTION_WORDS.get(tokens[0].lower())
+    if action is None:
+        raise ValueError(f"Unknown action: {tokens[0]}")
+    if len(tokens) < 2:
+        raise ValueError("Missing category. Example: /trash promos")
+    cat = resolve_category(tokens[1])
+    if cat is None:
+        raise ValueError(f"Unknown category: {tokens[1]}")
+    filters = OverrideFilters(category=cat)
+    for token in tokens[2:]:
+        if ":" not in token:
+            raise ValueError(f"Unknown filter token {token!r}. Usage: /trash|/archive|/tag|/keep <category> [from:<text>] [subject:<text>] [newer-than:<days>] [older-than:<days>] [limit:<n>]")
+        key, value = token.split(":", 1)
+        key = key.strip().lower()
+        value = value.strip()
+        if not value:
+            raise ValueError(f"Filter {key!r} requires a value")
+        if key == "from":
+            if filters.from_text is not None:
+                raise ValueError("Duplicate filter: from")
+            filters.from_text = value
+        elif key == "subject":
+            if filters.subject is not None:
+                raise ValueError("Duplicate filter: subject")
+            filters.subject = value
+        elif key in {"newer-than", "newer_than"}:
+            if filters.newer_than_days is not None:
+                raise ValueError("Duplicate filter: newer-than")
+            filters.newer_than_days = _parse_positive_int("newer-than", value)
+        elif key in {"older-than", "older_than"}:
+            if filters.older_than_days is not None:
+                raise ValueError("Duplicate filter: older-than")
+            filters.older_than_days = _parse_positive_int("older-than", value)
+        elif key == "limit":
+            if filters.limit is not None:
+                raise ValueError("Duplicate filter: limit")
+            filters.limit = _parse_positive_int("limit", value)
+            if filters.limit == 0:
+                raise ValueError("Invalid limit value '0': must be >= 1")
+        else:
+            raise ValueError(f"Unknown filter {key!r}. Supported: from, subject, newer-than, older-than, limit")
+    return action, filters

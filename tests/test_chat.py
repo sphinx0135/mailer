@@ -33,11 +33,21 @@ def test_chat_parser_and_policy():
 
 
 def test_parse_action_command_and_category_aliases():
-    assert parse_action_command("trash promos") == (IntendedAction.TRASH, Category.PROMOTIONS)
-    assert parse_action_command("archive ads") == (IntendedAction.TAG_AND_ARCHIVE, Category.PROMOTIONS)
-    assert parse_action_command("keep notifications") == (IntendedAction.NOOP, Category.NOTIFICATIONS)
-    assert parse_chat_input("/trash promos").kind == "set_action"
-    assert parse_chat_input("/archive receipts").kind == "set_action"
+    action, filters = parse_action_command('trash promos')
+    assert action == IntendedAction.TRASH
+    assert filters.category == Category.PROMOTIONS
+    assert filters.is_filtered is False
+    action, filters = parse_action_command('archive ads from:"daily deals" newer-than:7 limit:5')
+    assert action == IntendedAction.TAG_AND_ARCHIVE
+    assert filters.category == Category.PROMOTIONS
+    assert filters.from_text == 'daily deals'
+    assert filters.newer_than_days == 7
+    assert filters.limit == 5
+    action, filters = parse_action_command('keep notifications')
+    assert action == IntendedAction.NOOP
+    assert filters.category == Category.NOTIFICATIONS
+    assert parse_chat_input('/trash promos').kind == 'set_action'
+    assert parse_chat_input('/archive receipts').kind == 'set_action'
 
 
 def test_intended_action_overrides_and_protection():
@@ -110,13 +120,13 @@ def test_chat_cli_repl_smoke(tmp_path):
     fixture = Path.cwd() / "tests" / "fixtures" / "sample_messages.json"
     assert _run(["--json", "classify", "--input-json", str(fixture), "--llm", "mock"], Path.cwd(), env).returncode == 0
 
-    stdin = "/policy\n/trash promos\n/policy\n/review\n/clear\n/exit\n"
+    stdin = "/policy\n/trash promos\nAPPLY\n/policy\n/review\n/clear\n/exit\n"
     r = _run(["chat"], Path.cwd(), env, stdin=stdin)
     assert r.returncode == 0
     out = r.stdout
     assert "type /help" in out
     assert "No instructions or overrides" in out
-    assert "override: Promotions -> trash" in out
+    assert "Promotions -> trash" in out
     assert "pending message(s) updated" in out
     assert "Gmail Trash is soft-delete" in out
     assert "Session policy cleared" in out

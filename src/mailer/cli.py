@@ -11,9 +11,10 @@ from . import __version__
 from .core.config import AppConfig, ConfigError, config_to_dict, default_config_path, load_config, save_config
 from .core.audit import audit_event
 from .core.doctor import run_doctor
-from .core.engine import apply_chat_overrides, apply_planned_actions, classify_messages, plan_apply, undo_run
+from .core.engine import apply_chat_overrides, apply_planned_actions, classify_messages, plan_apply, preview_chat_overrides, undo_run
 from .core.models import NormalizedMessage
 from .core.chat import ChatPolicy, parse_action_command, parse_chat_input
+from .core.models import IntendedAction
 from .llm.mock import MockClassifier
 from .llm.openai_compatible import OpenAICompatibleClassifier
 from .runtime.ollama import OllamaConfig, OllamaRuntime, cleanup_stale_lockfiles
@@ -263,22 +264,23 @@ def _clean_trash(args: argparse.Namespace, config_path: Path, *, always_prompt: 
 
 _CHAT_HELP = """\
 Commands:
-  <plain text>            Add a triage instruction/policy for /classify (no reply writing)
-  /classify               Fetch and classify pending messages with current policy
-  /review                 List pending actions (dry-run)
-  /report                 Show classification summary
-  /apply                  Apply pending actions (requires typing APPLY to confirm)
-  /undo <run_id>          Undo a previous apply run
-  /trash <category>       Mark category for Gmail Trash (soft delete, reversible)
-  /clean-trash [opts]     Permanently empty Trash (type DELETE to confirm; irreversible)
-                          opts: older-than <days>, from <sender>, limit <n>
-  /archive <category>     Mark category for tag + archive
-  /tag <category>         Mark category for tag only
-  /keep <category>        Skip category
-  /policy                 Show current instructions and overrides
-  /clear                  Clear instructions and overrides
-  /help                   Show this help
-  /exit                   Quit
+  <plain text>                 Add a triage instruction/policy for /classify (no reply writing)
+  /classify                    Fetch and classify pending messages with current policy
+  /review                      List pending actions (dry-run)
+  /report                      Show classification summary
+  /apply                       Apply pending mailbox actions (requires typing APPLY)
+  /undo <run_id>               Undo a previous apply run
+  /trash <category> [filters]  Plan trash (Gmail mailbox action at /apply; type APPLY to confirm)
+  /archive <category> [filters] Plan archive (type APPLY to confirm)
+  /tag <category> [filters]    Plan tag-only (y/N)
+  /keep <category> [filters]   Plan keep/noop (y/N)
+  filters: from:<text> subject:<text> newer-than:<days> older-than:<days> limit:<n>
+  /clean-trash [opts]          Permanently empty Trash (type DELETE to confirm; irreversible)
+                               opts: older-than <days>, from <sender>, limit <n>
+  /policy                      Show current instructions and overrides
+  /clear                       Clear instructions and overrides
+  /help                        Show this help
+  /exit                        Quit
 """
 
 
@@ -353,23 +355,97 @@ def _run_chat(args: argparse.Namespace, config_path: Path) -> int:
             continue
         if kind == "set_action":
             try:
-                action, cat = parse_action_command(cmd.arg)
+                action, filters = parse_action_command(cmd.arg)
             except ValueError as e:
                 print(str(e))
                 continue
-            policy.set_override(cat, action)
-            cfg = _load_or_init_config(config_path)
+            try:
+                cfg = _load_or_init_config(config_path)
+            except ConfigError as e:
+                print(f"Config error: {e}")
+                continue
             conn = connect(default_db_path())
             init_db(conn)
             try:
-                counts = apply_chat_overrides(conn, cfg=cfg, overrides={cat: action})
+                from .core.engine import preview_chat_overrides
+                preview = preview_chat_overrides(conn, cfg=cfg, action=action, filters=filters)
+                counts = preview["counts"]
+                selected_ids = preview["selected_ids"]
+                if filters.is_filtered:
+                    print(
+                        f"Preview ({filters.describe()} -> {action.value}): "
+                        f"matched={counts['matched']} protected={counts['protected']} unchanged={counts['unchanged']} "
+                        f"missing_date={counts['missing_date']} eligible={counts['eligible']}"
+                    )
+                    if counts.get("limited", 0) > 0 and filters.limit is not None:
+                        print(f"limited to {counts['selected']} of {counts['eligible']}")
+                    if counts["eligible"] == 0:
+                        print("No eligible messages to update.")
+                        continue
+                    print("Plan only: nothing in the mailbox changes until /apply.")
+                    if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE}:
+                        prompt = f"Type APPLY to rewrite {counts['selected']} message(s): "
+                        confirm = input(prompt).strip()
+                        if confirm != "APPLY":
+                            print("Aborted. No changes made.")
+                            continue
+                    else:
+                        confirm = input(f"Rewrite {counts['selected']} message(s)? [y/N]: ").strip().lower()
+                        if confirm not in {"y", "yes"}:
+                            print("Aborted. No changes made.")
+                            continue
+                    apply_counts = apply_chat_overrides(
+                        conn,
+                        cfg=cfg,
+                        overrides={filters.category: action},
+                        selected_ids=selected_ids,
+                    )
+                    audit_event("chat.override", details={
+                        "action": action.value,
+                        "category": filters.category.value,
+                        "filters": filters.as_dict(),
+                        "counts": {k: int(v) for k, v in counts.items()},
+                    })
+                    print(
+                        f"{filters.category.value} -> {action.value}: {apply_counts['updated']} pending message(s) updated"
+                        + (f", {counts['protected']} protected" if counts["protected"] else "")
+                        + (f", {counts['unchanged']} unchanged" if counts["unchanged"] else "")
+                        + (f", {counts['missing_date']} missing-date excluded" if counts["missing_date"] else "")
+                    )
+                else:
+                    if counts["eligible"] == 0:
+                        print(
+                            f"{filters.category.value} -> {action.value}: 0 pending message(s) updated"
+                            + (f", {counts['protected']} protected" if counts["protected"] else "")
+                            + (f", {counts['unchanged']} unchanged" if counts["unchanged"] else "")
+                        )
+                        continue
+                    if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE}:
+                        prompt = f"Type APPLY to rewrite {counts['eligible']} message(s) ({filters.category.value} -> {action.value}): "
+                        confirm = input(prompt).strip()
+                        if confirm != "APPLY":
+                            print("Aborted. No changes made.")
+                            continue
+                    else:
+                        confirm = input(f"Rewrite {counts['eligible']} message(s) ({filters.category.value} -> {action.value})? [y/N]: ").strip().lower()
+                        if confirm not in {"y", "yes"}:
+                            print("Aborted. No changes made.")
+                            continue
+                    policy.set_override(filters.category, action)
+                    apply_counts = apply_chat_overrides(conn, cfg=cfg, overrides={filters.category: action})
+                    audit_event("chat.override", details={
+                        "action": action.value,
+                        "category": filters.category.value,
+                        "filters": {},
+                        "counts": {"matched": counts["matched"], "protected": counts["protected"], "unchanged": counts["unchanged"], "eligible": counts["eligible"], "updated": apply_counts["updated"]},
+                    })
+                    print(
+                        f"{filters.category.value} -> {action.value}: {apply_counts['updated']} pending message(s) updated"
+                        + (f", {counts['protected']} protected" if counts["protected"] else "")
+                        + (f", {counts['unchanged']} unchanged" if counts["unchanged"] else "")
+                    )
             finally:
                 conn.close()
-            print(
-                f"{cat.value} -> {action.value}: "
-                f"{counts['updated']} pending message(s) updated"
-                + (f", {counts['protected']} protected" if counts["protected"] else "")
-            )
             if action.value == "trash":
                 print("Gmail Trash is soft-delete (reversible with /undo); run /review then /apply.")
             continue

@@ -3,6 +3,7 @@
 import json
 import uuid
 from dataclasses import asdict
+from email.utils import parsedate_to_datetime
 from typing import Any, Iterable, Optional, Sequence
 
 from ..llm.base import Classifier
@@ -249,19 +250,152 @@ def decision_to_dict(d: Decision) -> dict[str, Any]:
     }
 
 
+def _parse_message_date(raw: object) -> Optional[Any]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt is not None:
+            return dt
+    except Exception:
+        pass
+    try:
+        # fallback for ISO-ish dates
+        from datetime import datetime
+        cleaned = text.replace("Z", "+00:00")
+        return datetime.fromisoformat(cleaned)
+    except Exception:
+        return None
+
+
+def _matches_filters(row: dict[str, Any], filters: Any, *, now=None) -> tuple[bool, bool]:
+    """Return (matches, missing_date_excluded). missing_date_excluded counts only date-filter misses."""
+    from datetime import datetime, timezone
+
+    from_text = (getattr(filters, "from_text", None) or "").lower()
+    if from_text:
+        hay = f"{row.get('sender_address') or ''} {row.get('sender_name') or ''}".lower()
+        if from_text not in hay:
+            return False, False
+    subject = (getattr(filters, "subject", None) or "").lower()
+    if subject:
+        if subject not in str(row.get("subject") or "").lower():
+            return False, False
+
+    needs_date = getattr(filters, "newer_than_days", None) is not None or getattr(filters, "older_than_days", None) is not None
+    if needs_date:
+        dt = _parse_message_date(row.get("date"))
+        if dt is None:
+            return False, True
+        now = now or datetime.now(timezone.utc)
+        if dt.tzinfo is None:
+            # assume UTC for naive parsed dates
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_days = (now - dt.astimezone(timezone.utc)).total_seconds() / 86400.0
+        newer = getattr(filters, "newer_than_days", None)
+        older = getattr(filters, "older_than_days", None)
+        if newer is not None and age_days > float(newer):
+            return False, False
+        if older is not None and age_days < float(older):
+            return False, False
+    return True, False
+
+
+def preview_chat_overrides(
+    conn,
+    *,
+    cfg: AppConfig,
+    action: IntendedAction,
+    filters: Any,
+    tagging_mode: str = "folders",
+) -> dict[str, Any]:
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    rows = conn.execute(
+        "SELECT * FROM messages WHERE provider=? AND account_id=? AND status='classified' AND category=? ORDER BY COALESCE(date,'') ASC, message_id ASC",
+        (cfg.provider.type, cfg.provider.account_id, filters.category.value),
+    ).fetchall()
+    counts = {"matched": 0, "protected": 0, "unchanged": 0, "missing_date": 0, "eligible": 0, "selected": 0}
+    selected_ids: list[str] = []
+    for row in rows:
+        d = dict(row)
+        matches, missing_date = _matches_filters(d, filters, now=now)
+        if missing_date:
+            counts["missing_date"] += 1
+            continue
+        if not matches:
+            continue
+        counts["matched"] += 1
+        msg = NormalizedMessage(
+            provider=str(d.get("provider") or cfg.provider.type),
+            account_id=str(d.get("account_id") or cfg.provider.account_id),
+            message_id=str(d.get("message_id") or ""),
+            subject=str(d.get("subject") or ""),
+            sender_address=d.get("sender_address"),
+            sender_name=d.get("sender_name"),
+            date=d.get("date"),
+            starred=bool(d.get("starred")),
+            important=None if d.get("important") is None else bool(d.get("important")),
+        )
+        if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=filters.category):
+            counts["protected"] += 1
+            continue
+        if str(d.get("intended_action") or "") == action.value:
+            counts["unchanged"] += 1
+            continue
+        counts["eligible"] += 1
+        limit = getattr(filters, "limit", None)
+        if limit is not None and len(selected_ids) >= limit:
+            continue
+        selected_ids.append(str(d["message_id"]))
+    counts["selected"] = len(selected_ids)
+    counts["limited"] = counts["eligible"] - counts["selected"]
+    return {"counts": counts, "selected_ids": selected_ids}
+
+
 def apply_chat_overrides(
     conn,
     *,
     cfg: AppConfig,
     overrides: dict[Category, IntendedAction],
     tagging_mode: str = "folders",
+    filters: Any = None,
+    selected_ids: Optional[Sequence[str]] = None,
 ) -> dict[str, int]:
     """Re-plan already-classified pending messages using chat action overrides.
 
     Only affects status='classified' rows; never touches applied messages or
-    protected (starred/important) flags.
+    protected (starred/important/NEVER_ARCHIVE) moves.
     """
     counts = {"updated": 0, "protected": 0, "matched": 0}
+    extra = {"unchanged": 0, "missing_date": 0}
+    if selected_ids is not None:
+        by_id = {
+            str(r["message_id"]): dict(r)
+            for r in conn.execute(
+                "SELECT * FROM messages WHERE provider=? AND account_id=? AND status='classified'",
+                (cfg.provider.type, cfg.provider.account_id),
+            ).fetchall()
+        }
+        action = next(iter(overrides.values()))
+        for message_id in selected_ids:
+            d = by_id.get(str(message_id))
+            if d is None:
+                continue
+            counts["matched"] += 1
+            if str(d.get("intended_action") or "") == action.value:
+                extra["unchanged"] += 1
+                continue
+            conn.execute(
+                "UPDATE messages SET intended_action=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
+                (action.value, utc_now_iso(), cfg.provider.type, cfg.provider.account_id, d["message_id"]),
+            )
+            counts["updated"] += 1
+        conn.commit()
+        return {**counts, **extra}
+
     rows = conn.execute(
         "SELECT * FROM messages WHERE provider=? AND account_id=? AND status='classified'",
         (cfg.provider.type, cfg.provider.account_id),
@@ -275,17 +409,32 @@ def apply_chat_overrides(
         action = overrides.get(cat)
         if action is None:
             continue
+        if filters is not None and getattr(filters, "category", None) != cat:
+            continue
+        if filters is not None:
+            matches, missing_date = _matches_filters(d, filters)
+            if missing_date:
+                extra["missing_date"] += 1
+                continue
+            if not matches:
+                continue
         counts["matched"] += 1
         msg = NormalizedMessage(
             provider=str(d.get("provider") or cfg.provider.type),
             account_id=str(d.get("account_id") or cfg.provider.account_id),
             message_id=str(d.get("message_id") or ""),
             subject=str(d.get("subject") or ""),
+            sender_address=d.get("sender_address"),
+            sender_name=d.get("sender_name"),
+            date=d.get("date"),
             starred=bool(d.get("starred")),
             important=None if d.get("important") is None else bool(d.get("important")),
         )
         if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=cat):
             counts["protected"] += 1
+            continue
+        if str(d.get("intended_action") or "") == action.value:
+            extra["unchanged"] += 1
             continue
         conn.execute(
             "UPDATE messages SET intended_action=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
@@ -293,7 +442,9 @@ def apply_chat_overrides(
         )
         counts["updated"] += 1
     conn.commit()
-    return counts
+    if filters is None and selected_ids is None:
+        return counts
+    return {**counts, **extra}
 
 
 def plan_apply(conn, *, cfg: AppConfig, limit: Optional[int] = None) -> list[dict[str, Any]]:
