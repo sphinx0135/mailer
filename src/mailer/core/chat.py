@@ -1,11 +1,159 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import shlex
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional, Protocol, Sequence, runtime_checkable
 
-from .models import Category, IntendedAction, NormalizedMessage
-from .safety import is_move_protected
+from .models import Category, IntendedAction
+
+
+@dataclass(slots=True)
+class CleanTrashSpec:
+    older_than_days: Optional[int] = None
+    sender: Optional[str] = None
+    limit: Optional[int] = None
+
+
+@dataclass(slots=True)
+class ClassifyResult:
+    ok: bool
+    run_id: str = ""
+    counts: dict[str, int] = field(default_factory=dict)
+    fetched: int = 0
+    interrupted: bool = False
+    error: str = ""
+
+
+@dataclass(slots=True)
+class ReviewRow:
+    message_id: str
+    category: str
+    intended_action: str
+    subject: str
+
+
+@dataclass(slots=True)
+class ReviewResult:
+    ok: bool
+    rows: list[ReviewRow] = field(default_factory=list)
+    error: str = ""
+
+
+@dataclass(slots=True)
+class ReportResult:
+    ok: bool
+    counts: dict[str, Any] = field(default_factory=dict)
+    error: str = ""
+
+
+@dataclass(slots=True)
+class ApplyPreview:
+    ok: bool
+    pending: int = 0
+    by_action: dict[str, int] = field(default_factory=dict)
+    error: str = ""
+
+
+@dataclass(slots=True)
+class ApplyResult:
+    ok: bool
+    run_id: str = ""
+    counts: dict[str, int] = field(default_factory=dict)
+    interrupted: bool = False
+    resumed: bool = False
+    error: str = ""
+
+
+@dataclass(slots=True)
+class UndoResult:
+    ok: bool
+    counts: dict[str, int] = field(default_factory=dict)
+    error: str = ""
+
+
+@dataclass(slots=True)
+class OverridePreviewResult:
+    ok: bool
+    action: str = ""
+    category: str = ""
+    filters: dict[str, Any] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+    selected_ids: list[str] = field(default_factory=list)
+    error: str = ""
+
+
+@dataclass(slots=True)
+class OverrideApplyResult:
+    ok: bool
+    action: str = ""
+    category: str = ""
+    filters: dict[str, Any] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+    error: str = ""
+
+
+@dataclass(slots=True)
+class CleanTrashPreview:
+    ok: bool
+    count: int = 0
+    supported: bool = True
+    error: str = ""
+
+
+@dataclass(slots=True)
+class CleanTrashResult:
+    ok: bool
+    deleted: int = 0
+    count: int = 0
+    errors: list[str] = field(default_factory=list)
+    error: str = ""
+
+
+@runtime_checkable
+class ChatRunner(Protocol):
+    def classify(self, policy_text: str, overrides: dict[Category, IntendedAction] | None, limit: Optional[int], *, progress: Any = None) -> ClassifyResult: ...
+    def review(self, limit: Optional[int]) -> ReviewResult: ...
+    def report(self, limit: Optional[int]) -> ReportResult: ...
+    def preview_apply(self, limit: Optional[int]) -> ApplyPreview: ...
+    def apply(self, limit: Optional[int], *, confirmed: bool = False, progress: Any = None) -> ApplyResult: ...
+    def undo(self, run_id: str) -> UndoResult: ...
+    def preview_override(self, action: IntendedAction, filters: OverrideFilters) -> OverridePreviewResult: ...
+    def apply_override(self, action: IntendedAction, filters: OverrideFilters, *, confirmed: bool = False) -> OverrideApplyResult: ...
+    def preview_clean_trash(self, spec: CleanTrashSpec) -> CleanTrashPreview: ...
+    def clean_trash(self, spec: CleanTrashSpec, *, confirmed: bool = False) -> CleanTrashResult: ...
+    def close(self) -> None: ...
+
+
+def parse_clean_trash_spec(text: str) -> CleanTrashSpec:
+    tokens = shlex.split(text) if text.strip() else []
+    spec = CleanTrashSpec()
+    i = 0
+    while i < len(tokens):
+        key = tokens[i].lower()
+        if key in {"older-than", "older_than", "from", "sender", "limit"}:
+            if i + 1 >= len(tokens):
+                raise ValueError("Usage: /clean-trash [older-than <days>] [from <sender>] [limit <n>]")
+            value = tokens[i + 1]
+            if key in {"older-than", "older_than"}:
+                try:
+                    spec.older_than_days = int(value)
+                except ValueError as e:
+                    raise ValueError(f"Invalid value for older-than: {value}") from e
+                if spec.older_than_days < 0:
+                    raise ValueError("Invalid value for older-than: must be >= 0")
+            elif key == "limit":
+                try:
+                    spec.limit = int(value)
+                except ValueError as e:
+                    raise ValueError(f"Invalid value for limit: {value}") from e
+                if spec.limit <= 0:
+                    raise ValueError("Invalid value for limit: must be >= 1")
+            else:
+                spec.sender = value
+            i += 2
+        else:
+            raise ValueError("Usage: /clean-trash [older-than <days>] [from <sender>] [limit <n>]")
+    return spec
 
 CATEGORY_ALIASES: dict[str, Category] = {
     "needs-action": Category.NEEDS_ACTION,

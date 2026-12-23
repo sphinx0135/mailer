@@ -13,8 +13,12 @@ from .core.audit import audit_event
 from .core.doctor import run_doctor
 from .core.engine import apply_chat_overrides, apply_planned_actions, classify_messages, plan_apply, preview_chat_overrides, undo_run
 from .core.models import NormalizedMessage
-from .core.chat import ChatPolicy, parse_action_command, parse_chat_input
-from .core.models import IntendedAction
+from .core.chat import (
+    ApplyPreview, ApplyResult, ChatPolicy, ClassifyResult, CleanTrashPreview, CleanTrashResult,
+    CleanTrashSpec, OverrideApplyResult, OverridePreviewResult, ReportResult, ReviewResult, ReviewRow,
+    UndoResult, parse_clean_trash_spec,
+)
+from .core.models import IntendedAction, Category, NormalizedMessage
 from .llm.mock import MockClassifier
 from .llm.openai_compatible import OpenAICompatibleClassifier
 from .runtime.ollama import OllamaConfig, OllamaRuntime, cleanup_stale_lockfiles
@@ -215,6 +219,284 @@ class _ManagedRuntimeSession:
         return False
 
 
+
+def _preview_clean_trash_with_provider(cfg: AppConfig, provider, spec: CleanTrashSpec) -> CleanTrashPreview:
+    caps = provider.declare_capabilities()
+    if not caps.supports_permanent_delete or not hasattr(provider, "list_trash_ids") or not hasattr(provider, "empty_trash"):
+        return CleanTrashPreview(ok=False, supported=False, error=f"Permanent Trash cleaning is not supported by {cfg.provider.type}")
+    ids = provider.list_trash_ids(older_than_days=spec.older_than_days, sender=spec.sender, limit=spec.limit)
+    return CleanTrashPreview(ok=True, supported=True, count=len(ids))
+
+
+def _apply_clean_trash_with_provider(provider, spec: CleanTrashSpec) -> CleanTrashResult:
+    result = provider.empty_trash(older_than_days=spec.older_than_days, sender=spec.sender, limit=spec.limit)
+    ok = bool(result.get("ok"))
+    return CleanTrashResult(ok=ok, deleted=int(result.get("deleted", 0) or 0), count=int(result.get("deleted", 0) or 0) + len(result.get("errors", []) or []), errors=[str(e) for e in (result.get("errors", []) or [])], error="" if ok else "Some messages could not be deleted")
+
+
+class CliChatRunner:
+    def __init__(self, *, config_path: Path, db_path: Path, json_output: bool = False, plain: bool = True, quiet: bool = False, verbose: bool = False, no_color: bool = True, llm: str = "mock"):
+        self.config_path = config_path
+        self.db_path = db_path
+        self.json_output = json_output
+        self.plain = plain
+        self.quiet = quiet
+        self.verbose = verbose
+        self.no_color = no_color
+        self.llm = llm
+        self._runtime = None
+        self._runtime_model = None
+
+    def _cfg(self):
+        return _load_or_init_config(self.config_path)
+
+    def _conn(self):
+        conn = connect(self.db_path)
+        init_db(conn)
+        return conn
+
+    def close(self) -> None:
+        if self._runtime is not None:
+            try:
+                self._runtime.stop()
+            except Exception:
+                pass
+            self._runtime = None
+
+    def _emit_progress_noop(self, event, info):
+        return None
+
+    def classify(self, policy_text: str, overrides: dict[Category, IntendedAction] | None, limit: Optional[int], *, progress: Any = None) -> ClassifyResult:
+        import uuid as _uuid
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return ClassifyResult(ok=False, error=f"Config error: {e}")
+        run_id = str(_uuid.uuid4())
+        try:
+            provider_obj = _make_provider(cfg)
+            from .core.contracts import TargetFilter
+            provider_obj.authenticate()
+            try:
+                page = provider_obj.list_targets(TargetFilter(mailbox=cfg.provider.inbox_folder, unread_only=True, max_messages=limit))
+                messages = provider_obj.fetch_summaries(page.message_ids)
+            finally:
+                try:
+                    provider_obj.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            return ClassifyResult(ok=False, run_id=run_id, error=f"{type(e).__name__}: {e}")
+        conn = self._conn()
+        try:
+            original_total = len(messages)
+            filtered = []
+            skipped_existing = 0
+            for m in messages:
+                row = get_message(conn, cfg.provider.type, cfg.provider.account_id, m.message_id)
+                if row and row.get("status") == "classified":
+                    skipped_existing += 1
+                elif row and row.get("status") == "error":
+                    filtered.append(m)
+                elif row is None:
+                    filtered.append(m)
+                else:
+                    skipped_existing += 1
+            messages = filtered
+        finally:
+            conn.close()
+        # managed model runtime is not auto-started in chat; adapter owns state if started externally later.
+        classifier = _make_classifier(cfg, self.llm, policy_text=policy_text)
+        conn = self._conn()
+        try:
+            audit_event("classify.start", details={"run_id": run_id, "total": len(messages), "skipped_existing": skipped_existing, "fetched": original_total, "llm": "chat"})
+            result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id, progress=progress, overrides=overrides)
+            conn.commit()
+        except Exception as e:
+            return ClassifyResult(ok=False, run_id=run_id, error=f"{type(e).__name__}: {e}")
+        finally:
+            conn.close()
+        payload = ClassifyResult(ok=not result.get("interrupted"), run_id=result["run_id"], counts=dict(result.get("counts", {})), fetched=original_total, interrupted=bool(result.get("interrupted")))
+        audit_event("classify.result", ok=payload.ok, details={"run_id": payload.run_id, "counts": payload.counts, "interrupted": payload.interrupted, "skipped_existing": skipped_existing})
+        return payload
+
+    def review(self, limit: Optional[int]) -> ReviewResult:
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return ReviewResult(ok=False, error=f"Config error: {e}")
+        conn = self._conn()
+        try:
+            from .storage.db import list_pending_actions
+            rows = list_pending_actions(conn, cfg.provider.type, cfg.provider.account_id, limit=limit)
+        finally:
+            conn.close()
+        return ReviewResult(ok=True, rows=[ReviewRow(message_id=str(r.get('message_id') or ''), category=str(r.get('category') or ''), intended_action=str(r.get('intended_action') or ''), subject=str(r.get('subject') or '')) for r in rows])
+
+    def report(self, limit: Optional[int]) -> ReportResult:
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return ReportResult(ok=False, error=f"Config error: {e}")
+        conn = self._conn()
+        try:
+            rows = list_messages_for_run_view(conn, cfg.provider.type, cfg.provider.account_id, limit=limit or 50)
+        finally:
+            conn.close()
+        by_cat: dict[str, int] = {}
+        by_action: dict[str, int] = {}
+        for r in rows:
+            cat = r.get("category") or "Unclassified"
+            by_cat[cat] = by_cat.get(cat, 0) + 1
+            act = r.get("intended_action") or "none"
+            by_action[act] = by_action.get(act, 0) + 1
+        return ReportResult(ok=True, counts={"total": len(rows), "by_category": dict(sorted(by_cat.items())), "by_action": dict(sorted(by_action.items()))})
+
+    def preview_apply(self, limit: Optional[int]) -> ApplyPreview:
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return ApplyPreview(ok=False, error=f"Config error: {e}")
+        conn = self._conn()
+        try:
+            plan = plan_apply(conn, cfg=cfg, limit=limit)
+        finally:
+            conn.close()
+        by_action: dict[str, int] = {}
+        for p in plan:
+            a = str(p.get('intended_action') or 'noop')
+            by_action[a] = by_action.get(a, 0) + 1
+        return ApplyPreview(ok=True, pending=len(plan), by_action=by_action)
+
+    def apply(self, limit: Optional[int], *, confirmed: bool = False, progress: Any = None) -> ApplyResult:
+        if not confirmed:
+            return ApplyResult(ok=False, error="Refusing to apply without confirmation.")
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return ApplyResult(ok=False, error=f"Config error: {e}")
+        conn = self._conn()
+        provider = _make_provider(cfg)
+        try:
+            provider.authenticate()
+            plan = plan_apply(conn, cfg=cfg, limit=limit)
+            if not plan:
+                return ApplyResult(ok=True, counts={"planned": 0, "applied": 0, "skipped": 0, "errors": 0, "refused": 0})
+            result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, mode="apply", progress=progress)
+            conn.commit()
+            return ApplyResult(ok=not result.get("interrupted"), run_id=str(result.get("run_id") or ""), counts=dict(result.get("counts", {})), interrupted=bool(result.get("interrupted")), resumed=bool(result.get("resumed")))
+        except Exception as e:
+            return ApplyResult(ok=False, error=f"{type(e).__name__}: {e}")
+        finally:
+            try:
+                provider.close()
+            except Exception:
+                pass
+            conn.close()
+
+    def undo(self, run_id: str) -> UndoResult:
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return UndoResult(ok=False, error=f"Config error: {e}")
+        conn = self._conn()
+        provider = _make_provider(cfg)
+        try:
+            provider.authenticate()
+            result = undo_run(conn=conn, cfg=cfg, provider=provider, run_id=run_id)
+            conn.commit()
+            return UndoResult(ok=True, counts=dict(result.get("counts", {})))
+        except Exception as e:
+            return UndoResult(ok=False, error=f"{type(e).__name__}: {e}")
+        finally:
+            try:
+                provider.close()
+            except Exception:
+                pass
+            conn.close()
+
+    def preview_override(self, action: IntendedAction, filters) -> OverridePreviewResult:
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return OverridePreviewResult(ok=False, error=f"Config error: {e}")
+        conn = self._conn()
+        try:
+            from .core.engine import preview_chat_overrides
+            preview = preview_chat_overrides(conn, cfg=cfg, action=action, filters=filters)
+            counts = {k: int(v) for k, v in preview["counts"].items()}
+            return OverridePreviewResult(ok=True, action=action.value, category=filters.category.value, filters=filters.as_dict(), counts=counts, selected_ids=list(preview["selected_ids"]))
+        finally:
+            conn.close()
+
+    def apply_override(self, action: IntendedAction, filters, *, confirmed: bool = False) -> OverrideApplyResult:
+        if not confirmed:
+            return OverrideApplyResult(ok=False, action=action.value, category=filters.category.value, filters=filters.as_dict(), error="Refusing to rewrite without confirmation.")
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return OverrideApplyResult(ok=False, error=f"Config error: {e}")
+        conn = self._conn()
+        try:
+            from .core.engine import preview_chat_overrides
+            preview = preview_chat_overrides(conn, cfg=cfg, action=action, filters=filters)
+            selected_ids = list(preview["selected_ids"])
+            counts = {k: int(v) for k, v in preview["counts"].items()}
+            if not selected_ids:
+                return OverrideApplyResult(ok=True, action=action.value, category=filters.category.value, filters=filters.as_dict(), counts=counts)
+            apply_counts = apply_chat_overrides(conn, cfg=cfg, overrides={filters.category: action}, selected_ids=selected_ids)
+            conn.commit()
+            audit_event("chat.override", details={"action": action.value, "category": filters.category.value, "filters": filters.as_dict(), "counts": {**counts, "updated": int(apply_counts.get("updated", 0))}})
+            out = {**counts, **{k: int(v) for k, v in apply_counts.items()}}
+            return OverrideApplyResult(ok=True, action=action.value, category=filters.category.value, filters=filters.as_dict(), counts=out)
+        finally:
+            conn.close()
+
+    def preview_clean_trash(self, spec: CleanTrashSpec) -> CleanTrashPreview:
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return CleanTrashPreview(ok=False, error=f"Config error: {e}")
+        provider = _make_provider(cfg)
+        try:
+            provider.authenticate()
+            return _preview_clean_trash_with_provider(cfg, provider, spec)
+        except Exception as e:
+            return CleanTrashPreview(ok=False, error=f"{type(e).__name__}: {e}")
+        finally:
+            try:
+                provider.close()
+            except Exception:
+                pass
+
+    def clean_trash(self, spec: CleanTrashSpec, *, confirmed: bool = False) -> CleanTrashResult:
+        if not confirmed:
+            return CleanTrashResult(ok=False, error="Refusing to permanently delete without confirmation.")
+        try:
+            cfg = self._cfg()
+        except ConfigError as e:
+            return CleanTrashResult(ok=False, error=f"Config error: {e}")
+        provider = _make_provider(cfg)
+        try:
+            provider.authenticate()
+            preview = _preview_clean_trash_with_provider(cfg, provider, spec)
+            if not preview.ok:
+                return CleanTrashResult(ok=False, error=preview.error)
+            if not preview.supported:
+                return CleanTrashResult(ok=False, error=preview.error or "Permanent Trash cleaning is not supported")
+            audit_event("trash.clean.start", details={"preview": preview.count, "older_than_days": spec.older_than_days, "limit": spec.limit})
+            res = _apply_clean_trash_with_provider(provider, spec)
+            audit_event("trash.clean.result", ok=res.ok, details={"deleted": res.deleted, "errors": len(res.errors)})
+            res.count = preview.count
+            return res
+        except Exception as e:
+            return CleanTrashResult(ok=False, error=f"{type(e).__name__}: {e}")
+        finally:
+            try:
+                provider.close()
+            except Exception:
+                pass
+
 def _clean_trash(args: argparse.Namespace, config_path: Path, *, always_prompt: bool = False) -> int:
     cfg = _load_or_init_config(config_path)
     provider = _make_provider(cfg)
@@ -285,235 +567,26 @@ Commands:
 
 
 def _parse_clean_trash_args(text: str) -> argparse.Namespace:
-    ns = argparse.Namespace(
-        older_than=None, sender=None, limit=None, confirm_delete=False,
+    spec = parse_clean_trash_spec(text)
+    return argparse.Namespace(
+        older_than=spec.older_than_days, sender=spec.sender, limit=spec.limit, confirm_delete=False,
         json=False, plain=True, quiet=False, verbose=False, no_color=True,
     )
-    tokens = text.split()
-    i = 0
-    while i < len(tokens):
-        key = tokens[i].lower()
-        if key in {"older-than", "limit", "from", "sender"}:
-            if i + 1 >= len(tokens):
-                raise ValueError(f"Missing value for {key}")
-            value = tokens[i + 1]
-            try:
-                if key == "older-than":
-                    ns.older_than = int(value)
-                elif key == "limit":
-                    ns.limit = int(value)
-                else:
-                    ns.sender = value
-            except ValueError:
-                raise ValueError(f"Invalid value for {key}: {value}")
-            i += 2
-        else:
-            raise ValueError("Usage: /clean-trash [older-than <days>] [from <sender>] [limit <n>]")
-    return ns
 
 
 def _run_chat(args: argparse.Namespace, config_path: Path) -> int:
-    policy = ChatPolicy()
-    base_argv = ["--plain"]
-    print("mailer chat - type /help for commands, /exit to quit")
-
-    while True:
-        try:
-            line = input("mailer> ")
-        except EOFError:
-            print()
-            return 0
-        except KeyboardInterrupt:
-            print()
-            return 130
-
-        cmd = parse_chat_input(line)
-        kind = cmd.kind
-        if kind == "empty":
-            continue
-        if kind == "exit":
-            return 0
-        if kind == "help":
-            print(_CHAT_HELP, end="")
-            continue
-        if kind == "instruction":
-            policy.add_instruction(cmd.arg)
-            print(f"Instruction added ({len(policy.instructions)} total).")
-            continue
-        if kind == "policy":
-            if not policy.instructions and not policy.overrides:
-                print("No instructions or overrides in this session.")
-            else:
-                for text in policy.instructions:
-                    print(f"instruction: {text}")
-                for cat, action in sorted(policy.overrides.items(), key=lambda kv: kv[0].value):
-                    print(f"override: {cat.value} -> {action.value}")
-            continue
-        if kind == "clear":
-            policy.clear()
-            print("Session policy cleared.")
-            continue
-        if kind == "set_action":
-            try:
-                action, filters = parse_action_command(cmd.arg)
-            except ValueError as e:
-                print(str(e))
-                continue
-            try:
-                cfg = _load_or_init_config(config_path)
-            except ConfigError as e:
-                print(f"Config error: {e}")
-                continue
-            conn = connect(default_db_path())
-            init_db(conn)
-            try:
-                from .core.engine import preview_chat_overrides
-                preview = preview_chat_overrides(conn, cfg=cfg, action=action, filters=filters)
-                counts = preview["counts"]
-                selected_ids = preview["selected_ids"]
-                if filters.is_filtered:
-                    print(
-                        f"Preview ({filters.describe()} -> {action.value}): "
-                        f"matched={counts['matched']} protected={counts['protected']} unchanged={counts['unchanged']} "
-                        f"missing_date={counts['missing_date']} eligible={counts['eligible']}"
-                    )
-                    if counts.get("limited", 0) > 0 and filters.limit is not None:
-                        print(f"limited to {counts['selected']} of {counts['eligible']}")
-                    if counts["eligible"] == 0:
-                        print("No eligible messages to update.")
-                        continue
-                    print("Plan only: nothing in the mailbox changes until /apply.")
-                    if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE}:
-                        prompt = f"Type APPLY to rewrite {counts['selected']} message(s): "
-                        confirm = input(prompt).strip()
-                        if confirm != "APPLY":
-                            print("Aborted. No changes made.")
-                            continue
-                    else:
-                        confirm = input(f"Rewrite {counts['selected']} message(s)? [y/N]: ").strip().lower()
-                        if confirm not in {"y", "yes"}:
-                            print("Aborted. No changes made.")
-                            continue
-                    apply_counts = apply_chat_overrides(
-                        conn,
-                        cfg=cfg,
-                        overrides={filters.category: action},
-                        selected_ids=selected_ids,
-                    )
-                    audit_event("chat.override", details={
-                        "action": action.value,
-                        "category": filters.category.value,
-                        "filters": filters.as_dict(),
-                        "counts": {k: int(v) for k, v in counts.items()},
-                    })
-                    print(
-                        f"{filters.category.value} -> {action.value}: {apply_counts['updated']} pending message(s) updated"
-                        + (f", {counts['protected']} protected" if counts["protected"] else "")
-                        + (f", {counts['unchanged']} unchanged" if counts["unchanged"] else "")
-                        + (f", {counts['missing_date']} missing-date excluded" if counts["missing_date"] else "")
-                    )
-                else:
-                    if counts["eligible"] == 0:
-                        print(
-                            f"{filters.category.value} -> {action.value}: 0 pending message(s) updated"
-                            + (f", {counts['protected']} protected" if counts["protected"] else "")
-                            + (f", {counts['unchanged']} unchanged" if counts["unchanged"] else "")
-                        )
-                        continue
-                    if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE}:
-                        prompt = f"Type APPLY to rewrite {counts['eligible']} message(s) ({filters.category.value} -> {action.value}): "
-                        confirm = input(prompt).strip()
-                        if confirm != "APPLY":
-                            print("Aborted. No changes made.")
-                            continue
-                    else:
-                        confirm = input(f"Rewrite {counts['eligible']} message(s) ({filters.category.value} -> {action.value})? [y/N]: ").strip().lower()
-                        if confirm not in {"y", "yes"}:
-                            print("Aborted. No changes made.")
-                            continue
-                    policy.set_override(filters.category, action)
-                    apply_counts = apply_chat_overrides(conn, cfg=cfg, overrides={filters.category: action})
-                    audit_event("chat.override", details={
-                        "action": action.value,
-                        "category": filters.category.value,
-                        "filters": {},
-                        "counts": {"matched": counts["matched"], "protected": counts["protected"], "unchanged": counts["unchanged"], "eligible": counts["eligible"], "updated": apply_counts["updated"]},
-                    })
-                    print(
-                        f"{filters.category.value} -> {action.value}: {apply_counts['updated']} pending message(s) updated"
-                        + (f", {counts['protected']} protected" if counts["protected"] else "")
-                        + (f", {counts['unchanged']} unchanged" if counts["unchanged"] else "")
-                    )
-            finally:
-                conn.close()
-            if action.value == "trash":
-                print("Gmail Trash is soft-delete (reversible with /undo); run /review then /apply.")
-            continue
-        if kind == "clean_trash":
-            try:
-                clean_args = _parse_clean_trash_args(cmd.arg)
-            except ValueError as e:
-                print(str(e))
-                continue
-            try:
-                rc = _clean_trash(clean_args, config_path, always_prompt=True)
-            except ConfigError as e:
-                print(f"Config error: {e}")
-                continue
-            if rc == 130:
-                return 130
-            continue
-        if kind == "unknown":
-            print(f"Unknown command: {cmd.arg} (type /help)")
-            continue
-
-        if kind == "classify":
-            rc = main(
-                base_argv + ["classify", "--llm", args.llm] + (["--limit", str(args.limit)] if args.limit is not None else []),
-                policy_text=policy.prompt_text(),
-                overrides=policy.overrides or None,
-            )
-            if rc == 130:
-                return 130
-            continue
-        if kind == "review":
-            main(base_argv + ["review"] + (["--limit", str(args.limit)] if args.limit is not None else []))
-            continue
-        if kind == "report":
-            main(base_argv + ["report"] + (["--limit", str(args.limit)] if args.limit is not None else []))
-            continue
-        if kind == "apply":
-            cfg = _load_or_init_config(config_path)
-            conn = connect(default_db_path())
-            init_db(conn)
-            pending = plan_apply(conn, cfg=cfg, limit=args.limit)
-            conn.close()
-            if not pending:
-                print("No pending actions.")
-                continue
-            trash_count = sum(1 for p in pending if p.get("intended_action") == "trash")
-            prompt = f"Apply {len(pending)} action(s)"
-            if trash_count:
-                prompt += f" ({trash_count} to Gmail Trash)"
-            print(prompt + "? type APPLY to confirm:")
-            try:
-                confirm = input("confirm> ")
-            except (EOFError, KeyboardInterrupt):
-                print()
-                continue
-            if confirm.strip() != "APPLY":
-                print("Cancelled.")
-                continue
-            main(base_argv + ["apply", "--confirm-apply"] + (["--limit", str(args.limit)] if args.limit is not None else []))
-            continue
-        if kind == "undo":
-            if not cmd.arg:
-                print("Usage: /undo <run_id>")
-                continue
-            main(base_argv + ["undo", cmd.arg])
-            continue
-    return 0
-
+    from .chat_repl import run_chat_repl
+    runner = CliChatRunner(
+        config_path=config_path,
+        db_path=default_db_path(),
+        json_output=bool(getattr(args, "json", False)),
+        plain=bool(getattr(args, "plain", True)),
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_color=bool(getattr(args, "no_color", True)),
+        llm=str(getattr(args, "llm", "mock")),
+    )
+    return run_chat_repl(runner, default_limit=getattr(args, "limit", None))
 
 def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides: Optional[dict] = None) -> int:
     parser = build_parser()
