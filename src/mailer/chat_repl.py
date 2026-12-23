@@ -173,13 +173,15 @@ def run_chat_repl(runner: ChatRunner, *, default_limit: Optional[int] = None) ->
 
                 if kind == "classify":
                     res = runner.classify(policy.prompt_text(), policy.overrides or None, default_limit, progress=_render_progress)
-                    if not res.ok:
-                        print(res.error or "Classify failed.")
+                    if res.interrupted:
+                        c = res.counts
+                        print(f"classify: total={c.get('total',0)} classified={c.get('classified',0)} cache_hits={c.get('cache_hits',0)} errors={c.get('errors',0)}")
+                        print(f"Interrupted. Resume with: mailer classify --run-id {res.run_id}")
+                    elif not res.ok:
+                        print(res.error or "Classify failed (no error details).")
                     else:
                         c = res.counts
                         print(f"classify: total={c.get('total',0)} classified={c.get('classified',0)} cache_hits={c.get('cache_hits',0)} errors={c.get('errors',0)}")
-                        if res.interrupted:
-                            print(f"Interrupted. Resume with run_id {res.run_id}")
                     continue
                 if kind == "review":
                     res = runner.review(default_limit)
@@ -213,13 +215,15 @@ def run_chat_repl(runner: ChatRunner, *, default_limit: Optional[int] = None) ->
                         print("Apply cancelled.")
                         continue
                     res = runner.apply(default_limit, confirmed=True, progress=_render_progress)
-                    if not res.ok:
+                    if res.interrupted:
+                        c = res.counts
+                        print(f"apply: applied={c.get('applied',0)} skipped={c.get('skipped',0)} refused={c.get('refused',0)} errors={c.get('errors',0)} run_id={res.run_id}")
+                        print(f"Interrupted. Resume with: mailer apply --run-id {res.run_id} --confirm-apply")
+                    elif not res.ok:
                         print(res.error or "Apply failed.")
                     else:
                         c = res.counts
                         print(f"apply: applied={c.get('applied',0)} skipped={c.get('skipped',0)} refused={c.get('refused',0)} errors={c.get('errors',0)} run_id={res.run_id}")
-                        if res.interrupted:
-                            print(f"Interrupted. Resume with: mailer apply --run-id {res.run_id} --confirm-apply")
                     continue
                 if kind == "undo":
                     if not cmd.arg:

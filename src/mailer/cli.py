@@ -316,7 +316,7 @@ class CliChatRunner:
             return ClassifyResult(ok=False, run_id=run_id, error=f"{type(e).__name__}: {e}")
         finally:
             conn.close()
-        payload = ClassifyResult(ok=not result.get("interrupted"), run_id=result["run_id"], counts=dict(result.get("counts", {})), fetched=original_total, interrupted=bool(result.get("interrupted")))
+        payload = ClassifyResult(ok=True, run_id=result["run_id"], counts=dict(result.get("counts", {})), fetched=original_total, interrupted=bool(result.get("interrupted")))
         audit_event("classify.result", ok=payload.ok, details={"run_id": payload.run_id, "counts": payload.counts, "interrupted": payload.interrupted, "skipped_existing": skipped_existing})
         return payload
 
@@ -384,7 +384,7 @@ class CliChatRunner:
                 return ApplyResult(ok=True, counts={"planned": 0, "applied": 0, "skipped": 0, "errors": 0, "refused": 0})
             result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, mode="apply", progress=progress)
             conn.commit()
-            return ApplyResult(ok=not result.get("interrupted"), run_id=str(result.get("run_id") or ""), counts=dict(result.get("counts", {})), interrupted=bool(result.get("interrupted")), resumed=bool(result.get("resumed")))
+            return ApplyResult(ok=True, run_id=str(result.get("run_id") or ""), counts=dict(result.get("counts", {})), interrupted=bool(result.get("interrupted")), resumed=bool(result.get("resumed")))
         except Exception as e:
             return ApplyResult(ok=False, error=f"{type(e).__name__}: {e}")
         finally:
@@ -797,7 +797,7 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                 result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id, progress=_progress, overrides=overrides)
                 conn.close()
 
-            payload = {"ok": not result.get("interrupted"), "run_id": result["run_id"], "counts": result["counts"] , "skipped_existing": skipped_existing, "fetched": original_total, "interrupted": bool(result.get("interrupted"))}
+            payload = {"ok": True, "run_id": result["run_id"], "counts": result["counts"] , "skipped_existing": skipped_existing, "fetched": original_total, "interrupted": bool(result.get("interrupted"))}
             if result.get("interrupted"):
                 payload["resume_command"] = f"python -m mailer classify --run-id {result['run_id']}"
             if runtime_note:
@@ -1029,12 +1029,14 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                 except Exception:
                     pass
                 conn.close()
-            payload = {"ok": result["counts"]["errors"] == 0 and not result.get("interrupted"), **summary, **result, "undo_command": f"python -m mailer undo {result['run_id']}"}
-            if result.get("interrupted"):
+            interrupted = bool(result.get("interrupted"))
+            payload = {"ok": result["counts"]["errors"] == 0, **summary, **result, "undo_command": f"python -m mailer undo {result['run_id']}"}
+            if interrupted:
+                payload["ok"] = True
                 payload["message"] = f"Interrupted. Resume with: python -m mailer apply --run-id {result['run_id']} --confirm-apply"
-            audit_event("apply.result", ok=payload["ok"], details={"run_id": result["run_id"], "counts": result.get("counts", {}), "interrupted": bool(result.get("interrupted"))})
+            audit_event("apply.result", ok=payload["ok"], details={"run_id": result["run_id"], "counts": result.get("counts", {}), "interrupted": interrupted})
             _emit(payload, as_json=args.json)
-            if result.get("interrupted"):
+            if interrupted:
                 return 130
             return 0 if result["counts"]["errors"] == 0 else 3
 

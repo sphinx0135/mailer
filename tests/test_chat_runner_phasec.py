@@ -128,6 +128,32 @@ def test_repl_clean_trash_confirmation(monkeypatch):
     assert not any(c[0]=='clean_trash' for c in r2.calls)
 
 
+def test_repl_interrupted_classify_and_apply_show_resume_hint(monkeypatch, capsys):
+    r = FakeRunner()
+    r.classify = lambda *a, **k: ClassifyResult(ok=True, run_id='run-c', counts={'total': 2, 'classified': 1, 'cache_hits': 0, 'errors': 0}, interrupted=True)
+    r.apply = lambda *a, **k: ApplyResult(ok=True, run_id='run-a', counts={'planned': 2, 'applied': 1, 'skipped': 0, 'errors': 0, 'refused': 0}, interrupted=True)
+    inputs = iter(['/classify', '/apply', 'APPLY', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda *a: next(inputs))
+    rc = run_chat_repl(r)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert 'Interrupted. Resume with: mailer classify --run-id run-c' in out
+    assert 'Interrupted. Resume with: mailer apply --run-id run-a --confirm-apply' in out
+    assert 'Classify failed.' not in out
+    assert 'Apply failed.' not in out
+
+
+def test_repl_ok_false_empty_error_prints_generic(monkeypatch, capsys):
+    r = FakeRunner()
+    r.classify = lambda *a, **k: ClassifyResult(ok=False, error='')
+    inputs = iter(['/classify', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda *a: next(inputs))
+    run_chat_repl(r)
+    out = capsys.readouterr().out
+    assert 'Classify failed' in out
+    assert out.count('failed') == 1
+
+
 def test_repl_closes_on_eof_keyboard_and_exception(monkeypatch):
     # EOF
     r = FakeRunner()
