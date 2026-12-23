@@ -84,3 +84,33 @@ def test_graph_apply_and_undo():
     assert undo.ok is True
     assert fake.moved[-1]["destination_folder"] == "Inbox"
     assert "AI/Receipts" not in fake.messages["g1"]["categories"]
+
+
+def test_graph_apply_refuses_protected_archive_per_message():
+    fake = FakeGraphClient()
+    provider = GraphProvider(GraphConfig(account_id="acct"), client=fake)
+
+    cases = [
+        ("p_personal", "Personal", False, None),
+        ("p_needs", "Needs-Action", False, None),
+        ("p_unknown", "Unknown", False, None),
+        ("p_starred", "Promotions", True, None),
+        ("p_important", "Promotions", False, True),
+        ("p_missing", None, False, None),
+        ("p_invalid", "NotARealCategory", False, None),
+    ]
+    for mid, cat, starred, important in cases:
+        fake.messages[mid] = {"id": mid, "subject": mid, "isRead": False, "importance": "high" if important else "normal", "categories": []}
+        msg = NormalizedMessage(provider="graph", account_id="acct", message_id=mid, subject=mid, folder="Inbox", unread=True, starred=starred, important=important, headers={"X-Graph-Categories": ""})
+        res = provider.apply_action(ApplyActionRequest(message=msg, category=cat, intended_action=IntendedAction.TAG_AND_ARCHIVE))
+        assert res.ok is True
+        assert res.skipped is True
+        assert res.reason == "refused: protected"
+        assert fake.messages[mid].get("parentFolderId") is None
+        assert all(m.get("message_id") != mid for m in fake.moved)
+
+    fake.messages["ok"] = {"id":"ok","subject":"ok","isRead":False,"importance":"normal","categories":[]}
+    ok_msg = NormalizedMessage(provider="graph",account_id="acct",message_id="ok",subject="ok",folder="Inbox",unread=True,headers={"X-Graph-Categories":""})
+    ok = provider.apply_action(ApplyActionRequest(message=ok_msg, category="Promotions", intended_action=IntendedAction.TAG_AND_ARCHIVE))
+    assert ok.ok is True and not ok.skipped
+    assert fake.messages["ok"].get("parentFolderId") == "Archive"

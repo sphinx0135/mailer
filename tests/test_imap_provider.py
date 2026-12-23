@@ -60,3 +60,50 @@ def test_imap_apply_resolves_moved_uid_and_undo():
     })
     assert undo.ok is True
     assert undo.after_location == "INBOX:unknown"
+
+
+def test_imap_apply_refuses_protected_archive_per_message():
+    fake = FakeIMAP4()
+    provider = IMAPProvider(
+        IMAPConfig(host="imap.example", username="u", password="p", account_id="acct"),
+        connection_factory=lambda _cfg: fake,
+    )
+    provider.authenticate()
+    msgs = provider.fetch_summaries(["2"])
+    from mailer.core.contracts import ApplyActionRequest
+    from mailer.core.models import IntendedAction
+
+    protected = [
+        ("Personal", False, None),
+        ("Needs-Action", False, None),
+        ("Unknown", False, None),
+        ("Promotions", True, None),
+        ("Promotions", False, True),
+        (None, False, None),
+        ("NotARealCategory", False, None),
+    ]
+    for cat, starred, important in protected:
+        msg = msgs[0]
+        msg.starred = starred
+        msg.important = important
+        req = ApplyActionRequest(message=msg, category=cat, intended_action=IntendedAction.TAG_AND_ARCHIVE, destination_folder="AI/Promotions")
+        res = provider.apply_action(req)
+        assert res.ok is True
+        assert res.skipped is True
+        assert res.reason == "refused: protected"
+        assert res.after_location == "INBOX:2"
+    # message still in INBOX, not moved
+    assert "2" in fake.folders["INBOX"]
+    assert not any(uid == "2" for folder, msgs in fake.folders.items() if folder != "INBOX" for uid in msgs)
+
+    # unprotected still archives
+    msg = msgs[0]
+    msg.starred = False
+    msg.important = None
+    req = ApplyActionRequest(message=msg, category="Promotions", intended_action=IntendedAction.TAG_AND_ARCHIVE, destination_folder="AI/Promotions")
+    res = provider.apply_action(req)
+    assert res.ok is True
+    assert not res.skipped
+    assert res.after_location.startswith("AI/Promotions:")
+
+

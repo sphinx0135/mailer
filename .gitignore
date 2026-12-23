@@ -66,6 +66,8 @@ opencode.json
 graphify-out/
 semantic_extract.py
 
+#development docs
 handoff.md
 inboxtriage-spec.md
 GMAIL_API_REFERENCE.md
+review-fixes-phase-abc.md

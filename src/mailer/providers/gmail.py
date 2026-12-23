@@ -186,6 +186,13 @@ class GmailProvider:
                 except Exception as e:
                     results[i] = ApplyActionResult(message_id=msg.message_id, ok=False, before_location=msg.folder, after_location=msg.folder, error=f"{type(e).__name__}: {e}")
                 continue
+            if p['req'].intended_action in {IntendedAction.TAG_AND_ARCHIVE, IntendedAction.TRASH} and is_move_protected(msg, category=p['req'].category):
+                results[i] = ApplyActionResult(
+                    message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=msg.folder,
+                    before_tags=p.get('before', []), after_tags=p.get('before', []), skipped=True, reason="refused: protected",
+                    details={"intended_action": p['req'].intended_action.value, "refused": "protected"},
+                )
+                continue
             key = (tuple(sorted(p['add'])), tuple(sorted(p['remove'])))
             if not p['add'] and not p['remove']:
                 results[i] = ApplyActionResult(message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=msg.folder, before_tags=p['before'], after_tags=p['after'])

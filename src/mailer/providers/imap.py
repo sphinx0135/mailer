@@ -235,6 +235,19 @@ class IMAPProvider(MailProvider):
             self._select(folder, readonly=False)
         before_location = f"{folder}:{msg.message_id}"
         before_tags: list[str] = []
+        from ..core.safety import is_move_protected
+        if request.intended_action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=request.category):
+            return ApplyActionResult(
+                message_id=msg.message_id,
+                ok=True,
+                before_location=before_location,
+                after_location=before_location,
+                before_tags=before_tags,
+                after_tags=before_tags,
+                skipped=True,
+                reason="refused: protected",
+                details={"intended_action": request.intended_action.value, "refused": "protected"},
+            )
         if request.intended_action == IntendedAction.TRASH:
             return ApplyActionResult(message_id=msg.message_id, ok=False, before_location=before_location, after_location=before_location, error="Trash action is not supported on IMAP; use archive or tag")
         if request.intended_action == IntendedAction.NOOP:

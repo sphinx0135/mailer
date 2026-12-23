@@ -104,6 +104,19 @@ class GraphProvider:
         cat_name = f"AI/{request.category}" if request.category else None
         before_loc = msg.folder or self.config.inbox_folder
         after_loc = before_loc
+        from ..core.safety import is_move_protected
+        if request.intended_action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=request.category):
+            return ApplyActionResult(
+                message_id=msg.message_id,
+                ok=True,
+                before_location=before_loc,
+                after_location=before_loc,
+                before_tags=[x for x in ((msg.headers or {}).get("X-Graph-Categories", "").split(",")) if x],
+                after_tags=categories,
+                skipped=True,
+                reason="refused: protected",
+                details={"intended_action": request.intended_action.value, "refused": "protected"},
+            )
         if request.intended_action == IntendedAction.TRASH:
             return ApplyActionResult(message_id=msg.message_id, ok=False, before_location=before_loc, after_location=before_loc, error="Trash action is not supported on Graph yet; use archive or tag")
         if request.intended_action in {IntendedAction.TAG_ONLY, IntendedAction.TAG_AND_ARCHIVE} and cat_name and cat_name not in categories:

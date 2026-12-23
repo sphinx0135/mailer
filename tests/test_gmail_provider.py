@@ -1,4 +1,4 @@
-﻿from mailer.core.contracts import ApplyActionRequest, TargetFilter
+from mailer.core.contracts import ApplyActionRequest, TargetFilter
 from mailer.core.models import IntendedAction, NormalizedMessage
 from mailer.providers.gmail import GmailConfig, GmailProvider
 from tests.contracts.provider_contract import assert_provider_contract_shape
@@ -186,6 +186,73 @@ def test_gmail_refuses_to_trash_starred_message():
     assert res.skipped is True
     assert res.reason == "refused: protected"
     assert fake.trashed == []
+
+
+def test_gmail_archive_refuses_protected_per_message_and_applies_others():
+    fake = FakeGmailClient()
+    fake.messages["promo"] = {
+        "id": "promo", "threadId": "t2", "snippet": "x", "labelIds": ["INBOX", "UNREAD"],
+        "payload": {"headers": [
+            {"name": "From", "value": "Shop <shop@example.com>"},
+            {"name": "Subject", "value": "Promo"},
+            {"name": "Date", "value": "Sat, 2 Jan 2026 00:00:00 +0000"},
+            {"name": "Message-ID", "value": "<promo@example.com>"},
+        ]},
+    }
+    provider = GmailProvider(GmailConfig(account_id="acct"), client=fake)
+    provider.authenticate()
+
+    cases = [
+        ("m_personal", {"category": "Personal"}),
+        ("m_needs", {"category": "Needs-Action"}),
+        ("m_unknown", {"category": "Unknown"}),
+        ("m_starred", {"category": "Promotions", "starred": True}),
+        ("m_important", {"category": "Promotions", "important": True}),
+        ("m_missing", {"category": None}),
+        ("m_invalid", {"category": "NotARealCategory"}),
+    ]
+    # seed messages in fake client so batch/modify would be possible if called
+    for mid, attrs in cases:
+        fake.messages[mid] = {
+            "id": mid, "threadId": f"t-{mid}", "snippet": "x", "labelIds": ["INBOX", "UNREAD"] + (["STARRED"] if attrs.get("starred") else []) + (["IMPORTANT"] if attrs.get("important") else []),
+            "payload": {"headers": [
+                {"name": "From", "value": "X <x@example.com>"},
+                {"name": "Subject", "value": mid},
+                {"name": "Date", "value": "Sat, 2 Jan 2026 00:00:00 +0000"},
+                {"name": "Message-ID", "value": f"<{mid}@example.com>"},
+            ]},
+        }
+
+    reqs = []
+    for mid, attrs in cases:
+        msg = NormalizedMessage(
+            provider="gmail", account_id="acct", message_id=mid, subject=mid, folder="INBOX", unread=True,
+            starred=bool(attrs.get("starred")), important=attrs.get("important"),
+            headers={"X-Gmail-Label-Ids": "INBOX,UNREAD" + (",STARRED" if attrs.get("starred") else "") + (",IMPORTANT" if attrs.get("important") else "")},
+        )
+        reqs.append(ApplyActionRequest(message=msg, category=attrs.get("category"), intended_action=IntendedAction.TAG_AND_ARCHIVE))
+    # include one unprotected message in same chunk
+    promo_msg = NormalizedMessage(provider="gmail", account_id="acct", message_id="promo", subject="Promo", folder="INBOX", unread=True, headers={"X-Gmail-Label-Ids": "INBOX,UNREAD"})
+    reqs.append(ApplyActionRequest(message=promo_msg, category="Promotions", intended_action=IntendedAction.TAG_AND_ARCHIVE))
+
+    results = provider.apply_actions(reqs)
+    by_id = {r.message_id: r for r in results}
+
+    for mid, _ in cases:
+        r = by_id[mid]
+        assert r.ok is True
+        assert r.skipped is True
+        assert r.reason == "refused: protected"
+        assert r.after_location == "INBOX"
+        # no label changes recorded for refused messages
+        assert all(call.get("message_id") != mid for call in fake.modified)
+        assert all(mid not in (call.get("message_ids") or []) for call in fake.batch_calls)
+        assert "INBOX" in fake.messages[mid]["labelIds"]
+
+    promo_res = by_id["promo"]
+    assert promo_res.ok is True
+    assert not promo_res.skipped
+    assert "INBOX" not in fake.messages["promo"]["labelIds"]
 
 
 def test_gmail_default_scope_allows_permanent_delete():

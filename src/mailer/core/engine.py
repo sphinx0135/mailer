@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import uuid
@@ -19,7 +19,7 @@ from .models import (
     MessageStatus,
     NormalizedMessage,
 )
-from .safety import is_move_protected
+from .safety import coerce_category, is_move_protected
 
 
 def _is_bulk_signal(msg: NormalizedMessage) -> bool:
@@ -28,6 +28,17 @@ def _is_bulk_signal(msg: NormalizedMessage) -> bool:
 
 def _eligible_for_sender_cache(category: Category) -> bool:
     return category in {Category.NEWSLETTERS, Category.PROMOTIONS, Category.SOCIAL, Category.NOTIFICATIONS, Category.RECEIPTS}
+
+
+def _tag_fallback_for_mode(tagging_mode: str) -> IntendedAction:
+    return IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
+
+
+def _infer_tagging_mode(cfg: AppConfig) -> str:
+    ptype = str(getattr(getattr(cfg, "provider", None), "type", "") or "").lower()
+    if ptype in {"gmail", "graph"}:
+        return "native_tags"
+    return "folders"
 
 
 def compute_intended_action(
@@ -39,7 +50,7 @@ def compute_intended_action(
     important: Optional[bool] = None,
     overrides: Optional[dict[Category, IntendedAction]] = None,
 ) -> IntendedAction:
-    tag_fallback = IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
+    tag_fallback = _tag_fallback_for_mode(tagging_mode)
     msg = NormalizedMessage(
         provider="",
         account_id="",
@@ -447,14 +458,48 @@ def apply_chat_overrides(
     return {**counts, **extra}
 
 
-def plan_apply(conn, *, cfg: AppConfig, limit: Optional[int] = None) -> list[dict[str, Any]]:
+def plan_apply(conn, *, cfg: AppConfig, limit: Optional[int] = None, tagging_mode: str | None = None) -> list[dict[str, Any]]:
     from ..storage.db import list_pending_actions
 
+    mode = tagging_mode or _infer_tagging_mode(cfg)
+    tag_fallback = _tag_fallback_for_mode(mode)
     rows = list_pending_actions(conn, cfg.provider.type, cfg.provider.account_id, limit=limit)
     plan = []
     for row in rows:
         action = row.get("intended_action") or IntendedAction.NOOP.value
         dest = None
+        downgraded = False
+        msg = NormalizedMessage(
+            provider=str(row.get("provider") or cfg.provider.type),
+            account_id=str(row.get("account_id") or cfg.provider.account_id),
+            message_id=str(row.get("message_id") or ""),
+            subject=str(row.get("subject") or ""),
+            sender_address=row.get("sender_address"),
+            sender_name=row.get("sender_name"),
+            date=row.get("date"),
+            starred=bool(row.get("starred")),
+            important=None if row.get("important") is None else bool(row.get("important")),
+            folder=row.get("folder"),
+            uidvalidity=row.get("uidvalidity"),
+        )
+        if action in {IntendedAction.TAG_AND_ARCHIVE.value, IntendedAction.TRASH.value} and is_move_protected(msg, category=row.get("category")):
+            downgraded = True
+            action = tag_fallback.value
+            conn.execute(
+                "UPDATE messages SET intended_action=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
+                (action, utc_now_iso(), cfg.provider.type, cfg.provider.account_id, row["message_id"]),
+            )
+            # Downgrade is stable in DB; do not plan a mailbox move.
+            plan.append({
+                "message_id": row["message_id"],
+                "category": row.get("category"),
+                "intended_action": action,
+                "destination_folder": None,
+                "current_location": row.get("current_location") or (f"{row.get('folder')}:{row.get('message_id')}" if row.get("folder") else None),
+                "subject": row.get("subject"),
+                "downgraded_protected": True,
+            })
+            continue
         if action == IntendedAction.TAG_AND_ARCHIVE.value and row.get("category"):
             dest = f"AI/{row['category']}"
         plan.append({
@@ -465,6 +510,8 @@ def plan_apply(conn, *, cfg: AppConfig, limit: Optional[int] = None) -> list[dic
             "current_location": row.get("current_location") or (f"{row.get('folder')}:{row.get('message_id')}" if row.get("folder") else None),
             "subject": row.get("subject"),
         })
+    if any(item.get('downgraded_protected') for item in plan):
+        conn.commit()
     return plan
 
 
@@ -539,6 +586,18 @@ def apply_planned_actions(
             headers={"Message-ID": rowd.get("message_id_header") or ""},
         )
         action = IntendedAction(item.get("intended_action") or rowd.get("intended_action") or IntendedAction.NOOP.value)
+        # Downgraded protected rows were stabilized in DB by plan_apply; never mutate mailbox for them.
+        if item.get("downgraded_protected") and action in {IntendedAction.NOOP, IntendedAction.TAG_ONLY}:
+            # If downgraded to TAG_ONLY on a native-tags account it's safe, but only when provider supports it.
+            # For NOOP (folder fallback) skip entirely.
+            if action == IntendedAction.NOOP:
+                counts["skipped"] += 1
+                if progress:
+                    try:
+                        progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "skipped"})
+                    except Exception:
+                        pass
+                continue
         req = ApplyActionRequest(message=msg, category=str(rowd.get("category") or "Unknown"), intended_action=action, destination_folder=item.get("destination_folder"))
         work.append({"idx": idx, "rowd": rowd, "msg": msg, "action": action, "req": req, "message_id": message_id})
 
