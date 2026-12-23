@@ -569,6 +569,15 @@ def apply_planned_actions(
                     pass
             continue
         rowd = dict(row)
+        # Fix 3: refused/downgraded rows leave pending queue; skip rows no longer pending.
+        if str(rowd.get("status") or "") != MessageStatus.CLASSIFIED.value:
+            counts["skipped"] += 1
+            if progress:
+                try:
+                    progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "skipped"})
+                except Exception:
+                    pass
+            continue
         msg = NormalizedMessage(
             provider=rowd["provider"],
             account_id=rowd["account_id"],
@@ -613,7 +622,13 @@ def apply_planned_actions(
             if getattr(result, "details", None):
                 details.update(result.details)
             record_action(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, message_id=message_id, action_type="refused", before_location=result.before_location, after_location=result.after_location, before_tags=result.before_tags, after_tags=result.after_tags, details=details)
-            conn.execute("UPDATE messages SET error_text=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?", (str(result.reason or "refused")[:500], utc_now_iso(), cfg.provider.type, cfg.provider.account_id, message_id))
+            # Refused rows must leave pending queue (Fix 3): downgrade intended action to tag-fallback/noop and mark skipped (no schema change).
+            tag_fallback = _tag_fallback_for_mode(_infer_tagging_mode(cfg))
+            downgraded_action = tag_fallback.value
+            conn.execute(
+                "UPDATE messages SET status=?, intended_action=?, error_text=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
+                (MessageStatus.SKIPPED.value, downgraded_action, str(result.reason or "refused")[:500], utc_now_iso(), cfg.provider.type, cfg.provider.account_id, message_id),
+            )
             counts["refused"] += 1
             conn.commit()
             status = "refused"

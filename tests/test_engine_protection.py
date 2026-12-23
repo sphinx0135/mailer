@@ -133,26 +133,29 @@ def test_apply_planned_actions_records_refused_not_error(tmp_path):
     conn = connect(db)
     init_db(conn)
     _seed(conn, cfg, "promo", "Promotions", intended_action="trash")
+    # Simulate a protected row that reaches provider (stale/manual plan bypass): provider refuses.
     _seed(conn, cfg, "personal", "Personal", intended_action="trash")
     conn.commit()
 
     provider = FakeGmailProvider()
-    plan = plan_apply(conn, cfg=cfg)
-    # Fix 1: protected rows are downgraded at plan time (last line of defense remains in provider).
-    personal = [p for p in plan if p["message_id"] == "personal"][0]
-    assert personal["intended_action"] == "noop"
-    assert personal.get("downgraded_protected") is True
+    # Bypass plan_apply downgrade to exercise provider refusal + Fix 3 state transition.
+    plan = [
+        {"message_id": "promo", "category": "Promotions", "intended_action": "trash", "destination_folder": None, "current_location": "INBOX:promo", "subject": "s"},
+        {"message_id": "personal", "category": "Personal", "intended_action": "trash", "destination_folder": None, "current_location": "INBOX:personal", "subject": "s"},
+    ]
     result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan)
 
     assert result["counts"]["applied"] == 1
-    assert result["counts"]["refused"] == 0
+    assert result["counts"]["refused"] == 1
     assert result["counts"]["errors"] == 0
     assert provider.trashed == ["promo"]
 
     actions = list_actions_for_run(conn, result["run_id"])
     by_msg = {a["message_id"]: a for a in actions}
-    assert "personal" not in by_msg  # never sent to provider as move
+    assert by_msg["personal"]["action_type"] == "refused"
     assert by_msg["promo"]["action_type"] == "apply"
-    row = conn.execute("SELECT status, intended_action FROM messages WHERE message_id='personal'").fetchone()
-    assert row["status"] == "classified"
+    row = conn.execute("SELECT status, intended_action, error_text FROM messages WHERE message_id='personal'").fetchone()
+    # Fix 3: refused row leaves pending queue; downgraded action, status skipped (no schema change), reason recorded once.
+    assert row["status"] == "skipped"
     assert row["intended_action"] == "noop"
+    assert row["error_text"] == "refused: protected"
