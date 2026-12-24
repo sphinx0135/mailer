@@ -55,6 +55,13 @@ class IntendedAction(str, Enum):
     NOOP = "noop"
 
 
+class ActionType(str, Enum):
+    APPLY = "apply"
+    REFUSED = "refused"
+    UNDO = "undo"
+    UNDO_ERROR = "undo_error"
+
+
 @dataclass(slots=True)
 class NormalizedMessage:
     provider: str

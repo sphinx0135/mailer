@@ -302,7 +302,7 @@ def _tokenize_action_args(arg: str) -> list[str]:
         raise ValueError(f"Invalid arguments: {e}. Usage: /trash|/archive|/tag|/keep <category> [from:<text>] [subject:<text>] [newer-than:<days>] [older-than:<days>] [limit:<n>]") from e
 
 
-def _parse_positive_int(name: str, raw: str) -> int:
+def _parse_non_negative_int(name: str, raw: str) -> int:
     try:
         n = int(raw)
     except ValueError as e:
@@ -344,15 +344,15 @@ def parse_action_command(arg: str) -> tuple[IntendedAction, OverrideFilters]:
         elif key in {"newer-than", "newer_than"}:
             if filters.newer_than_days is not None:
                 raise ValueError("Duplicate filter: newer-than")
-            filters.newer_than_days = _parse_positive_int("newer-than", value)
+            filters.newer_than_days = _parse_non_negative_int("newer-than", value)
         elif key in {"older-than", "older_than"}:
             if filters.older_than_days is not None:
                 raise ValueError("Duplicate filter: older-than")
-            filters.older_than_days = _parse_positive_int("older-than", value)
+            filters.older_than_days = _parse_non_negative_int("older-than", value)
         elif key == "limit":
             if filters.limit is not None:
                 raise ValueError("Duplicate filter: limit")
-            filters.limit = _parse_positive_int("limit", value)
+            filters.limit = _parse_non_negative_int("limit", value)
             if filters.limit == 0:
                 raise ValueError("Invalid limit value '0': must be >= 1")
         else:

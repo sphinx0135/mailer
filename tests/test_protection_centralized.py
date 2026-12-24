@@ -94,3 +94,14 @@ def test_structure_check_allows_only_reason_annotation_in_apply_safety_overrides
     assert protection_offenders(ENGINE, allowed) == []
     outside = 'def other(msg):\n    ' + REASON_ANNOTATION + '\n        pass\n'
     assert protection_offenders(ENGINE, outside) != []
+
+
+def test_no_utf8_bom_in_python_sources():
+    bom = b'\xef\xbb\xbf'
+    offenders = [
+        str(path)
+        for root in ('src/mailer', 'tests')
+        for path in Path(root).rglob('*.py')
+        if path.read_bytes().startswith(bom)
+    ]
+    assert offenders == []

@@ -16,12 +16,20 @@ def coerce_category(value: object) -> Optional[Category]:
     return None
 
 
-def is_move_protected(msg: NormalizedMessage, *, category: object = None) -> bool:
-    if bool(getattr(msg, "starred", False)):
+def is_move_protected_flags(*, starred: bool = False, important: Optional[bool] = None, category: object = None) -> bool:
+    if bool(starred):
         return True
-    if getattr(msg, "important", None) is True:
+    if important is True:
         return True
     cat = coerce_category(category)
     if cat is None:
         return True
     return cat in NEVER_ARCHIVE
+
+
+def is_move_protected(msg: NormalizedMessage, *, category: object = None) -> bool:
+    return is_move_protected_flags(
+        starred=getattr(msg, "starred", False),
+        important=getattr(msg, "important", None),
+        category=category,
+    )

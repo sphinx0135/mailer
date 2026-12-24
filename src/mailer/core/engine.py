@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import asdict
+from dataclasses import dataclass, fields
 from email.utils import parsedate_to_datetime
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from ..llm.base import Classifier
 from ..storage.db import finish_run, get_sender_rule, start_run, upsert_message, upsert_sender_rule
 from .config import AppConfig, config_to_dict
 from .models import (
     utc_now_iso,
+    ActionType,
     Category,
     Classification,
     Decision,
@@ -19,7 +20,95 @@ from .models import (
     MessageStatus,
     NormalizedMessage,
 )
-from .safety import coerce_category, is_move_protected
+from .safety import coerce_category, is_move_protected, is_move_protected_flags
+
+TAGGING_MODE = "folders"
+
+
+@dataclass(slots=True, eq=False)
+class Counts:
+    """Typed count record with mapping compatibility for CLI/JSON consumers."""
+
+    def as_dict(self) -> dict[str, int]:
+        return {f.name: int(getattr(self, f.name)) for f in fields(self)}
+
+    def __getitem__(self, key: str) -> int:
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+    def keys(self):
+        return self.as_dict().keys()
+
+    def items(self):
+        return self.as_dict().items()
+
+    def values(self):
+        return self.as_dict().values()
+
+    def __iter__(self):
+        return iter(self.as_dict())
+
+    def __len__(self) -> int:
+        return len(fields(self))
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, dict):
+            return self.as_dict() == other
+        if isinstance(other, Counts):
+            return self.as_dict() == other.as_dict()
+        return NotImplemented
+
+
+@dataclass(slots=True, eq=False)
+class OverridePreviewCounts(Counts):
+    matched: int = 0
+    protected: int = 0
+    unchanged: int = 0
+    missing_date: int = 0
+    eligible: int = 0
+    selected: int = 0
+    limited: int = 0
+
+
+@dataclass(slots=True, eq=False)
+class OverrideCounts(Counts):
+    updated: int = 0
+    protected: int = 0
+    matched: int = 0
+    unchanged: int = 0
+    missing_date: int = 0
+    skipped: int = 0
+
+
+@dataclass(slots=True, eq=False)
+class ApplyCounts(Counts):
+    planned: int = 0
+    applied: int = 0
+    skipped: int = 0
+    errors: int = 0
+    refused: int = 0
+
+
+def _row_to_message(row: dict[str, Any], cfg: AppConfig) -> NormalizedMessage:
+    """Single DB-row -> NormalizedMessage conversion for preview, plan and apply."""
+    return NormalizedMessage(
+        provider=str(row.get("provider") or cfg.provider.type),
+        account_id=str(row.get("account_id") or cfg.provider.account_id),
+        message_id=str(row.get("message_id") or ""),
+        thread_id=row.get("thread_id"),
+        sender_address=row.get("sender_address"),
+        sender_name=row.get("sender_name"),
+        subject=str(row.get("subject") or ""),
+        date=row.get("date"),
+        unread=bool(row["unread"]) if row.get("unread") is not None else True,
+        starred=bool(row.get("starred")),
+        important=None if row.get("important") is None else bool(row.get("important")),
+        folder=row.get("folder"),
+        uidvalidity=row.get("uidvalidity"),
+        headers={"Message-ID": row.get("message_id_header") or ""},
+    )
 
 
 def _is_bulk_signal(msg: NormalizedMessage) -> bool:
@@ -38,7 +127,7 @@ def _infer_tagging_mode(cfg: AppConfig) -> str:
     ptype = str(getattr(getattr(cfg, "provider", None), "type", "") or "").lower()
     if ptype in {"gmail", "graph"}:
         return "native_tags"
-    return "folders"
+    return TAGGING_MODE
 
 
 def compute_intended_action(
@@ -51,15 +140,7 @@ def compute_intended_action(
     overrides: Optional[dict[Category, IntendedAction]] = None,
 ) -> IntendedAction:
     tag_fallback = _tag_fallback_for_mode(tagging_mode)
-    msg = NormalizedMessage(
-        provider="",
-        account_id="",
-        message_id="",
-        subject="",
-        starred=starred,
-        important=important,
-    )
-    protected = is_move_protected(msg, category=category)
+    protected = is_move_protected_flags(starred=starred, important=important, category=category)
     if overrides and category in overrides:
         action = overrides[category]
         if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and protected:
@@ -69,7 +150,7 @@ def compute_intended_action(
         return tag_fallback
     if category.value in set(cfg.behavior.auto_archive_categories):
         # On folder-fallback accounts, only archive-eligible categories may move.
-        if tagging_mode == "folders" and category not in {Category.RECEIPTS, Category.NOTIFICATIONS, Category.NEWSLETTERS, Category.PROMOTIONS, Category.SOCIAL}:
+        if tagging_mode == TAGGING_MODE and category not in {Category.RECEIPTS, Category.NOTIFICATIONS, Category.NEWSLETTERS, Category.PROMOTIONS, Category.SOCIAL}:
             return IntendedAction.NOOP
         return IntendedAction.TAG_AND_ARCHIVE
     return IntendedAction.TAG_ONLY if tagging_mode in {"native_tags", "keywords"} else IntendedAction.NOOP
@@ -132,7 +213,7 @@ def classify_messages(
     cfg: AppConfig,
     messages: Sequence[NormalizedMessage],
     classifier: Classifier,
-    tagging_mode: str = "folders",
+    tagging_mode: str = TAGGING_MODE,
     run_id: str | None = None,
     mode: str = "classify",
     progress=None,
@@ -334,7 +415,7 @@ def preview_chat_overrides(
     cfg: AppConfig,
     action: IntendedAction,
     filters: Any,
-    tagging_mode: str = "folders",
+    tagging_mode: str = TAGGING_MODE,
 ) -> dict[str, Any]:
     from datetime import datetime, timezone
 
@@ -343,42 +424,32 @@ def preview_chat_overrides(
         "SELECT * FROM messages WHERE provider=? AND account_id=? AND status='classified' AND category=?",
         (cfg.provider.type, cfg.provider.account_id, filters.category.value),
     ).fetchall()
-    counts = {"matched": 0, "protected": 0, "unchanged": 0, "missing_date": 0, "eligible": 0, "selected": 0}
+    counts = OverridePreviewCounts()
     eligible_rows: list[dict[str, Any]] = []
     for row in rows:
         d = dict(row)
         matches, missing_date = _matches_filters(d, filters, now=now)
         if missing_date:
-            counts["missing_date"] += 1
+            counts.missing_date += 1
             continue
         if not matches:
             continue
-        counts["matched"] += 1
-        msg = NormalizedMessage(
-            provider=str(d.get("provider") or cfg.provider.type),
-            account_id=str(d.get("account_id") or cfg.provider.account_id),
-            message_id=str(d.get("message_id") or ""),
-            subject=str(d.get("subject") or ""),
-            sender_address=d.get("sender_address"),
-            sender_name=d.get("sender_name"),
-            date=d.get("date"),
-            starred=bool(d.get("starred")),
-            important=None if d.get("important") is None else bool(d.get("important")),
-        )
+        counts.matched += 1
+        msg = _row_to_message(d, cfg)
         if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=filters.category):
-            counts["protected"] += 1
+            counts.protected += 1
             continue
         if str(d.get("intended_action") or "") == action.value:
-            counts["unchanged"] += 1
+            counts.unchanged += 1
             continue
-        counts["eligible"] += 1
+        counts.eligible += 1
         eligible_rows.append(d)
 
     eligible_rows.sort(key=lambda d: _date_sort_key(d.get("date"), str(d.get("message_id") or "")))
     limit = getattr(filters, "limit", None)
     selected_ids = [str(d["message_id"]) for d in (eligible_rows[:limit] if limit is not None else eligible_rows)]
-    counts["selected"] = len(selected_ids)
-    counts["limited"] = counts["eligible"] - counts["selected"]
+    counts.selected = len(selected_ids)
+    counts.limited = counts.eligible - counts.selected
     return {"counts": counts, "selected_ids": selected_ids}
 
 
@@ -388,17 +459,16 @@ def apply_chat_overrides(
     cfg: AppConfig,
     overrides: dict[Category, IntendedAction] | None = None,
     action: Optional[IntendedAction] = None,
-    tagging_mode: str = "folders",
-    filters: Any = None,
+    tagging_mode: str = TAGGING_MODE,
+    filters: Any = None,  # accepted for preview-call compatibility; selected_ids is authoritative
     selected_ids: Optional[Sequence[str]] = None,
-) -> dict[str, int]:
+) -> OverrideCounts:
     """Re-plan already-classified pending messages using chat action overrides.
 
     Only affects status='classified' rows; never touches applied messages or
     protected (starred/important/NEVER_ARCHIVE) moves.
     """
-    counts = {"updated": 0, "protected": 0, "matched": 0}
-    extra = {"unchanged": 0, "missing_date": 0, "skipped": 0}
+    counts = OverrideCounts()
     if selected_ids is not None:
         if action is None:
             raise ValueError("action is required when selected_ids is provided")
@@ -413,38 +483,27 @@ def apply_chat_overrides(
             d = by_id.get(str(message_id))
             if d is None:
                 # Row was applied, skipped or otherwise left classified status since preview.
-                extra["skipped"] += 1
+                counts.skipped += 1
                 continue
-            counts["matched"] += 1
-            if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE}:
-                try:
-                    cat = Category(d["category"]) if d.get("category") else Category.UNKNOWN
-                except Exception:
-                    cat = Category.UNKNOWN
-                msg = NormalizedMessage(
-                    provider=str(d.get("provider") or cfg.provider.type),
-                    account_id=str(d.get("account_id") or cfg.provider.account_id),
-                    message_id=str(d.get("message_id") or ""),
-                    subject=str(d.get("subject") or ""),
-                    sender_address=d.get("sender_address"),
-                    sender_name=d.get("sender_name"),
-                    date=d.get("date"),
-                    starred=bool(d.get("starred")),
-                    important=None if d.get("important") is None else bool(d.get("important")),
-                )
-                if is_move_protected(msg, category=cat):
-                    counts["protected"] += 1
-                    continue
+            counts.matched += 1
+            try:
+                cat = Category(d["category"]) if d.get("category") else Category.UNKNOWN
+            except Exception:
+                cat = Category.UNKNOWN
+            msg = _row_to_message(d, cfg)
+            if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=cat):
+                counts.protected += 1
+                continue
             if str(d.get("intended_action") or "") == action.value:
-                extra["unchanged"] += 1
+                counts.unchanged += 1
                 continue
             conn.execute(
                 "UPDATE messages SET intended_action=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
                 (action.value, utc_now_iso(), cfg.provider.type, cfg.provider.account_id, d["message_id"]),
             )
-            counts["updated"] += 1
+            counts.updated += 1
         conn.commit()
-        return {**counts, **extra}
+        return counts
 
     rows = conn.execute(
         "SELECT * FROM messages WHERE provider=? AND account_id=? AND status='classified'",
@@ -456,43 +515,24 @@ def apply_chat_overrides(
             cat = Category(d["category"]) if d.get("category") else Category.UNKNOWN
         except Exception:
             cat = Category.UNKNOWN
-        action = (overrides or {}).get(cat)
-        if action is None:
+        row_action = (overrides or {}).get(cat)
+        if row_action is None:
             continue
-        if filters is not None and getattr(filters, "category", None) != cat:
+        counts.matched += 1
+        msg = _row_to_message(d, cfg)
+        if row_action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=cat):
+            counts.protected += 1
             continue
-        if filters is not None:
-            matches, missing_date = _matches_filters(d, filters)
-            if missing_date:
-                extra["missing_date"] += 1
-                continue
-            if not matches:
-                continue
-        counts["matched"] += 1
-        msg = NormalizedMessage(
-            provider=str(d.get("provider") or cfg.provider.type),
-            account_id=str(d.get("account_id") or cfg.provider.account_id),
-            message_id=str(d.get("message_id") or ""),
-            subject=str(d.get("subject") or ""),
-            sender_address=d.get("sender_address"),
-            sender_name=d.get("sender_name"),
-            date=d.get("date"),
-            starred=bool(d.get("starred")),
-            important=None if d.get("important") is None else bool(d.get("important")),
-        )
-        if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE} and is_move_protected(msg, category=cat):
-            counts["protected"] += 1
-            continue
-        if str(d.get("intended_action") or "") == action.value:
-            extra["unchanged"] += 1
+        if str(d.get("intended_action") or "") == row_action.value:
+            counts.unchanged += 1
             continue
         conn.execute(
             "UPDATE messages SET intended_action=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
-            (action.value, utc_now_iso(), cfg.provider.type, cfg.provider.account_id, d["message_id"]),
+            (row_action.value, utc_now_iso(), cfg.provider.type, cfg.provider.account_id, d["message_id"]),
         )
-        counts["updated"] += 1
+        counts.updated += 1
     conn.commit()
-    return {**counts, **extra}
+    return counts
 
 
 def plan_apply(conn, *, cfg: AppConfig, limit: Optional[int] = None, tagging_mode: str | None = None) -> list[dict[str, Any]]:
@@ -506,19 +546,7 @@ def plan_apply(conn, *, cfg: AppConfig, limit: Optional[int] = None, tagging_mod
         action = row.get("intended_action") or IntendedAction.NOOP.value
         dest = None
         downgraded = False
-        msg = NormalizedMessage(
-            provider=str(row.get("provider") or cfg.provider.type),
-            account_id=str(row.get("account_id") or cfg.provider.account_id),
-            message_id=str(row.get("message_id") or ""),
-            subject=str(row.get("subject") or ""),
-            sender_address=row.get("sender_address"),
-            sender_name=row.get("sender_name"),
-            date=row.get("date"),
-            starred=bool(row.get("starred")),
-            important=None if row.get("important") is None else bool(row.get("important")),
-            folder=row.get("folder"),
-            uidvalidity=row.get("uidvalidity"),
-        )
+        msg = _row_to_message(row, cfg)
         if action in {IntendedAction.TAG_AND_ARCHIVE.value, IntendedAction.TRASH.value} and is_move_protected(msg, category=row.get("category")):
             downgraded = True
             action = tag_fallback.value
@@ -574,8 +602,8 @@ def apply_planned_actions(
         if str(run.get('provider')) != cfg.provider.type or str(run.get('account_id')) != cfg.provider.account_id:
             raise ValueError(f'run_id belongs to a different account: {run.get("provider")}:{run.get("account_id")}')
 
-    already = {a["message_id"] for a in list_actions_for_run(conn, run_id) if a.get("action_type") == "apply"}
-    counts = {"planned": len(plan), "applied": 0, "skipped": 0, "errors": 0, "refused": 0}
+    already = {a["message_id"] for a in list_actions_for_run(conn, run_id) if a.get("action_type") == ActionType.APPLY.value}
+    counts = ApplyCounts(planned=len(plan))
     # Folder fallback: ensure destinations exist before mutating.
     cats = sorted({p["category"] for p in plan if p.get("destination_folder") and p.get("category")})
     if cats and hasattr(provider, "ensure_tag_destinations"):
@@ -586,7 +614,7 @@ def apply_planned_actions(
     for idx, item in enumerate(plan):
         message_id = str(item["message_id"])
         if message_id in already:
-            counts["skipped"] += 1
+            counts.skipped += 1
             if progress:
                 try:
                     progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "skipped"})
@@ -598,7 +626,7 @@ def apply_planned_actions(
             (cfg.provider.type, cfg.provider.account_id, message_id),
         ).fetchone()
         if row is None:
-            counts["errors"] += 1
+            counts.errors += 1
             if progress:
                 try:
                     progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "error"})
@@ -608,36 +636,21 @@ def apply_planned_actions(
         rowd = dict(row)
         # Fix 3: refused/downgraded rows leave pending queue; skip rows no longer pending.
         if str(rowd.get("status") or "") != MessageStatus.CLASSIFIED.value:
-            counts["skipped"] += 1
+            counts.skipped += 1
             if progress:
                 try:
                     progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "skipped"})
                 except Exception:
                     pass
             continue
-        msg = NormalizedMessage(
-            provider=rowd["provider"],
-            account_id=rowd["account_id"],
-            message_id=rowd["message_id"],
-            thread_id=rowd.get("thread_id"),
-            sender_address=rowd.get("sender_address"),
-            sender_name=rowd.get("sender_name"),
-            subject=rowd.get("subject") or "",
-            date=rowd.get("date"),
-            unread=bool(rowd["unread"]) if rowd.get("unread") is not None else True,
-            starred=bool(rowd["starred"]) if rowd.get("starred") is not None else False,
-            important=None if rowd.get("important") is None else bool(rowd["important"]),
-            folder=rowd.get("folder"),
-            uidvalidity=rowd.get("uidvalidity"),
-            headers={"Message-ID": rowd.get("message_id_header") or ""},
-        )
+        msg = _row_to_message(rowd, cfg)
         action = IntendedAction(item.get("intended_action") or rowd.get("intended_action") or IntendedAction.NOOP.value)
         # Downgraded protected rows were stabilized in DB by plan_apply; never mutate mailbox for them.
         if item.get("downgraded_protected") and action in {IntendedAction.NOOP, IntendedAction.TAG_ONLY}:
             # If downgraded to TAG_ONLY on a native-tags account it's safe, but only when provider supports it.
             # For NOOP (folder fallback) skip entirely.
             if action == IntendedAction.NOOP:
-                counts["skipped"] += 1
+                counts.skipped += 1
                 if progress:
                     try:
                         progress("apply_item_done", {"index": idx, "total": len(plan), "message_id": message_id, "status": "skipped"})
@@ -651,14 +664,14 @@ def apply_planned_actions(
         rowd = entry["rowd"]; msg = entry["msg"]; action = entry["action"]; idx = entry["idx"]; message_id = entry["message_id"]
         if not result.ok:
             mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, message_id, result.error or "apply failed")
-            counts["errors"] += 1
+            counts.errors += 1
             conn.commit()
             status = "error"
         elif getattr(result, "skipped", False) or getattr(result, "reason", None):
             details = {"intended_action": action.value, "category": rowd.get("category"), "source_uid": msg.message_id, "source_folder": msg.folder, "uidvalidity": msg.uidvalidity, "reason": result.reason}
             if getattr(result, "details", None):
                 details.update(result.details)
-            record_action(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, message_id=message_id, action_type="refused", before_location=result.before_location, after_location=result.after_location, before_tags=result.before_tags, after_tags=result.after_tags, details=details)
+            record_action(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, message_id=message_id, action_type=ActionType.REFUSED.value, before_location=result.before_location, after_location=result.after_location, before_tags=result.before_tags, after_tags=result.after_tags, details=details)
             # Refused rows must leave pending queue (Fix 3): downgrade intended action to tag-fallback/noop and mark skipped (no schema change).
             tag_fallback = _tag_fallback_for_mode(_infer_tagging_mode(cfg))
             downgraded_action = tag_fallback.value
@@ -666,18 +679,18 @@ def apply_planned_actions(
                 "UPDATE messages SET status=?, intended_action=?, error_text=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?",
                 (MessageStatus.SKIPPED.value, downgraded_action, str(result.reason or "refused")[:500], utc_now_iso(), cfg.provider.type, cfg.provider.account_id, message_id),
             )
-            counts["refused"] += 1
+            counts.refused += 1
             conn.commit()
             status = "refused"
         else:
             details = {"intended_action": action.value, "category": rowd.get("category"), "source_uid": msg.message_id, "source_folder": msg.folder, "uidvalidity": msg.uidvalidity}
             if getattr(result, "details", None):
                 details.update(result.details)
-            record_action(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, message_id=message_id, action_type="apply", before_location=result.before_location, after_location=result.after_location, before_tags=result.before_tags, after_tags=result.after_tags, details=details)
+            record_action(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, message_id=message_id, action_type=ActionType.APPLY.value, before_location=result.before_location, after_location=result.after_location, before_tags=result.before_tags, after_tags=result.after_tags, details=details)
             mark_message_applied(conn, cfg.provider.type, cfg.provider.account_id, message_id, after_location=result.after_location, intended_action=action.value)
             if getattr(result, "details", None) and result.details.get("warning"):
                 conn.execute("UPDATE messages SET error_text=?, updated_at=? WHERE provider=? AND account_id=? AND message_id=?", (str(result.details.get("warning"))[:500], utc_now_iso(), cfg.provider.type, cfg.provider.account_id, message_id))
-            counts["applied"] += 1
+            counts.applied += 1
             conn.commit()
             status = "applied"
         if progress:
@@ -737,7 +750,7 @@ def apply_planned_actions(
                     break
                 except Exception as e:
                     mark_message_error(conn, cfg.provider.type, cfg.provider.account_id, entry["message_id"], f"{type(e).__name__}: {e}")
-                    counts["errors"] += 1
+                    counts.errors += 1
                     conn.commit()
                     if progress:
                         try:
@@ -748,16 +761,17 @@ def apply_planned_actions(
                 _record(entry, result)
     except KeyboardInterrupt:
         interrupted = True
-    finish_run(conn, run_id=run_id, counts=counts)
+    counts_dict = counts.as_dict()
+    finish_run(conn, run_id=run_id, counts=counts_dict)
     conn.commit()
-    return {"run_id": run_id, "counts": counts, "resumed": bool(already), "interrupted": interrupted}
+    return {"run_id": run_id, "counts": counts_dict, "resumed": bool(already), "interrupted": interrupted}
 
 
 def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:
     from ..storage.db import finish_run, list_actions_for_run, record_action, start_run
 
     actions = list_actions_for_run(conn, run_id)
-    to_undo = [a for a in actions if a.get("action_type") == "apply"]
+    to_undo = [a for a in actions if a.get("action_type") == ActionType.APPLY.value]
     undo_run_id = str(uuid.uuid4())
     start_run(conn, run_id=undo_run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, mode="undo", config_snapshot=config_to_dict(cfg))
     counts = {"selected": len(to_undo), "undone": 0, "errors": 0}
@@ -765,14 +779,14 @@ def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:
         try:
             result = provider.reverse_action(action)
         except Exception as e:
-            counts["errors"] += 1
+            counts.errors += 1
             record_action(
                 conn,
                 run_id=undo_run_id,
                 provider=str(action.get("provider") or cfg.provider.type),
                 account_id=str(action.get("account_id") or cfg.provider.account_id),
                 message_id=str(action.get("message_id")),
-                action_type="undo_error",
+                action_type=ActionType.UNDO_ERROR.value,
                 before_location=action.get("after_location"),
                 after_location=action.get("before_location"),
                 before_tags=[],
@@ -794,7 +808,7 @@ def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:
                 provider=cfg.provider.type,
                 account_id=cfg.provider.account_id,
                 message_id=str(action.get("message_id")),
-                action_type="undo",
+                action_type=ActionType.UNDO.value,
                 before_location=result.before_location,
                 after_location=result.after_location,
                 before_tags=result.before_tags,
@@ -803,14 +817,14 @@ def undo_run(*, conn, cfg: AppConfig, provider, run_id: str) -> dict[str, Any]:
             )
             counts["undone"] += 1
         else:
-            counts["errors"] += 1
+            counts.errors += 1
             record_action(
                 conn,
                 run_id=undo_run_id,
                 provider=cfg.provider.type,
                 account_id=cfg.provider.account_id,
                 message_id=str(action.get("message_id")),
-                action_type="undo_error",
+                action_type=ActionType.UNDO_ERROR.value,
                 before_location=result.before_location or action.get("after_location"),
                 after_location=result.after_location or action.get("before_location"),
                 before_tags=result.before_tags,

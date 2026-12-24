@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from mailer.core.config import AppConfig, save_config
 from mailer.core.models import utc_now_iso

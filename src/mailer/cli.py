@@ -5,14 +5,13 @@ import json
 import sys
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from . import __version__
 from .core.config import AppConfig, ConfigError, config_to_dict, default_config_path, load_config, save_config
 from .core.audit import audit_event
 from .core.doctor import run_doctor
-from .core.engine import apply_chat_overrides, apply_planned_actions, classify_messages, plan_apply, preview_chat_overrides, undo_run
-from .core.models import NormalizedMessage
+from .core.engine import TAGGING_MODE, apply_chat_overrides, apply_planned_actions, classify_messages, plan_apply, preview_chat_overrides, undo_run
 from .core.chat import (
     ApplyPreview, ApplyResult, ChatPolicy, ClassifyResult, CleanTrashPreview, CleanTrashResult,
     CleanTrashSpec, OverrideApplyResult, OverridePreviewResult, ReportResult, ReviewResult, ReviewRow,
@@ -103,11 +102,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_trash = sub.add_parser("trash", help="Manage provider Trash.", parents=[common])
     trash_sub = p_trash.add_subparsers(dest="trash_command")
     p_trash_clean = trash_sub.add_parser("clean", help="Permanently delete messages already in Trash.", parents=[common])
-    p_trash_clean.add_argument("--older-than", type=int, default=None, metavar="DAYS", help="Only delete Trash items older than DAYS.")
-    p_trash_clean.add_argument("--sender", default=None, help="Only delete Trash items from this sender.")
-    p_trash_clean.add_argument("--limit", type=int, default=None, help="Max Trash items to delete.")
-    p_trash_clean.add_argument("--confirm-delete", action="store_true", help="Confirm permanent deletion without an interactive prompt.")
+    _add_clean_trash_options(p_trash_clean)
 
+    return parser
+
+
+def _clean_trash_args_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(add_help=False)
+    _add_clean_trash_options(parser)
     return parser
 
 
@@ -220,16 +222,104 @@ class _ManagedRuntimeSession:
 
 
 
-def _preview_clean_trash_with_provider(cfg: AppConfig, provider, spec: CleanTrashSpec) -> CleanTrashPreview:
+def _fetch_provider_messages(cfg: AppConfig, limit: Optional[int]) -> list[NormalizedMessage]:
+    provider = _make_provider(cfg)
+    from .core.contracts import TargetFilter
+    provider.authenticate()
+    try:
+        page = provider.list_targets(TargetFilter(mailbox=cfg.provider.inbox_folder, unread_only=True, max_messages=limit))
+        return provider.fetch_summaries(page.message_ids)
+    finally:
+        try:
+            provider.close()
+        except Exception:
+            pass
+
+
+def _filter_classify_messages(
+    conn, cfg: AppConfig, messages: Sequence[NormalizedMessage], *,
+    reclassify_unknown: bool = False,
+    reclassify_errors: bool = False,
+    include_other_statuses: bool = True,
+) -> tuple[list[NormalizedMessage], int]:
+    filtered: list[NormalizedMessage] = []
+    skipped_existing = 0
+    for m in messages:
+        row = get_message(conn, cfg.provider.type, cfg.provider.account_id, m.message_id)
+        if row and row.get("status") == "classified":
+            if reclassify_unknown and (row.get("category") or "").lower() == "unknown":
+                filtered.append(m)
+            else:
+                skipped_existing += 1
+        elif row and row.get("status") == "error":
+            if reclassify_errors:
+                filtered.append(m)
+            else:
+                skipped_existing += 1
+        elif row is None or include_other_statuses:
+            filtered.append(m)
+        else:
+            skipped_existing += 1
+    return filtered, skipped_existing
+
+
+def _run_classify_path(
+    *, conn, cfg: AppConfig, messages: Sequence[NormalizedMessage], classifier,
+    run_id: str, llm_label: str, skipped_existing: int, fetched: int,
+    progress=None, overrides=None,
+) -> dict[str, Any]:
+    """Single classify implementation shared by the CLI command and the chat adapter."""
+    audit_event("classify.start", details={"run_id": run_id, "total": len(messages), "skipped_existing": skipped_existing, "fetched": fetched, "llm": llm_label})
+    result = classify_messages(
+        conn=conn, cfg=cfg, messages=messages, classifier=classifier,
+        tagging_mode=TAGGING_MODE, mode="classify-dry-run", run_id=run_id,
+        progress=progress, overrides=overrides,
+    )
+    conn.commit()
+    audit_event(
+        "classify.result", ok=True,
+        details={"run_id": result["run_id"], "counts": result.get("counts", {}), "interrupted": bool(result.get("interrupted")), "skipped_existing": skipped_existing},
+    )
+    return result
+
+
+def _add_clean_trash_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--older-than", type=int, default=None, metavar="DAYS", help="Only delete Trash items older than DAYS.")
+    parser.add_argument("--sender", default=None, help="Only delete Trash items from this sender.")
+    parser.add_argument("--limit", type=int, default=None, help="Max Trash items to delete.")
+    parser.add_argument("--confirm-delete", action="store_true", help="Confirm permanent deletion without an interactive prompt.")
+
+
+def _clean_trash_spec_from_args(args: argparse.Namespace) -> CleanTrashSpec:
+    return CleanTrashSpec(
+        older_than_days=getattr(args, "older_than", None),
+        sender=getattr(args, "sender", None),
+        limit=getattr(args, "limit", None),
+    )
+
+
+def _supports_clean_trash(cfg: AppConfig, provider) -> bool:
     caps = provider.declare_capabilities()
-    if not caps.supports_permanent_delete or not hasattr(provider, "list_trash_ids") or not hasattr(provider, "empty_trash"):
+    return bool(caps.supports_permanent_delete) and hasattr(provider, "list_trash_ids") and hasattr(provider, "empty_trash")
+
+
+def _preview_clean_trash_ids(provider, spec: CleanTrashSpec) -> list[str]:
+    return provider.list_trash_ids(older_than_days=spec.older_than_days, sender=spec.sender, limit=spec.limit)
+
+
+def _delete_clean_trash(provider, spec: CleanTrashSpec) -> dict[str, Any]:
+    return provider.empty_trash(older_than_days=spec.older_than_days, sender=spec.sender, limit=spec.limit)
+
+
+def _preview_clean_trash_with_provider(cfg: AppConfig, provider, spec: CleanTrashSpec) -> CleanTrashPreview:
+    if not _supports_clean_trash(cfg, provider):
         return CleanTrashPreview(ok=False, supported=False, error=f"Permanent Trash cleaning is not supported by {cfg.provider.type}")
-    ids = provider.list_trash_ids(older_than_days=spec.older_than_days, sender=spec.sender, limit=spec.limit)
+    ids = _preview_clean_trash_ids(provider, spec)
     return CleanTrashPreview(ok=True, supported=True, count=len(ids))
 
 
 def _apply_clean_trash_with_provider(provider, spec: CleanTrashSpec) -> CleanTrashResult:
-    result = provider.empty_trash(older_than_days=spec.older_than_days, sender=spec.sender, limit=spec.limit)
+    result = _delete_clean_trash(provider, spec)
     ok = bool(result.get("ok"))
     return CleanTrashResult(ok=ok, deleted=int(result.get("deleted", 0) or 0), count=int(result.get("deleted", 0) or 0) + len(result.get("errors", []) or []), errors=[str(e) for e in (result.get("errors", []) or [])], error="" if ok else "Some messages could not be deleted")
 
@@ -259,9 +349,6 @@ class CliChatRunner:
         # it owns no managed runtime (decisions 1A/2A) and no persistent handles.
         self._closed = True
 
-    def _emit_progress_noop(self, event, info):
-        return None
-
     def classify(self, policy_text: str, overrides: dict[Category, IntendedAction] | None, limit: Optional[int], *, progress: Any = None) -> ClassifyResult:
         import uuid as _uuid
         try:
@@ -270,51 +357,31 @@ class CliChatRunner:
             return ClassifyResult(ok=False, error=f"Config error: {e}")
         run_id = str(_uuid.uuid4())
         try:
-            provider_obj = _make_provider(cfg)
-            from .core.contracts import TargetFilter
-            provider_obj.authenticate()
-            try:
-                page = provider_obj.list_targets(TargetFilter(mailbox=cfg.provider.inbox_folder, unread_only=True, max_messages=limit))
-                messages = provider_obj.fetch_summaries(page.message_ids)
-            finally:
-                try:
-                    provider_obj.close()
-                except Exception:
-                    pass
+            messages = _fetch_provider_messages(cfg, limit)
         except Exception as e:
             return ClassifyResult(ok=False, run_id=run_id, error=f"{type(e).__name__}: {e}")
         conn = self._conn()
         try:
             original_total = len(messages)
-            filtered = []
-            skipped_existing = 0
-            for m in messages:
-                row = get_message(conn, cfg.provider.type, cfg.provider.account_id, m.message_id)
-                if row and row.get("status") == "classified":
-                    skipped_existing += 1
-                elif row and row.get("status") == "error":
-                    filtered.append(m)
-                elif row is None:
-                    filtered.append(m)
-                else:
-                    skipped_existing += 1
-            messages = filtered
+            messages, skipped_existing = _filter_classify_messages(
+                conn, cfg, messages, reclassify_errors=True, include_other_statuses=False,
+            )
         finally:
             conn.close()
         # managed model runtime is not auto-started in chat; adapter owns state if started externally later.
         classifier = _make_classifier(cfg, self.llm, policy_text=policy_text)
         conn = self._conn()
         try:
-            audit_event("classify.start", details={"run_id": run_id, "total": len(messages), "skipped_existing": skipped_existing, "fetched": original_total, "llm": "chat"})
-            result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id, progress=progress, overrides=overrides)
-            conn.commit()
+            result = _run_classify_path(
+                conn=conn, cfg=cfg, messages=messages, classifier=classifier,
+                run_id=run_id, llm_label="chat", skipped_existing=skipped_existing,
+                fetched=original_total, progress=progress, overrides=overrides,
+            )
         except Exception as e:
             return ClassifyResult(ok=False, run_id=run_id, error=f"{type(e).__name__}: {e}")
         finally:
             conn.close()
-        payload = ClassifyResult(ok=True, run_id=result["run_id"], counts=dict(result.get("counts", {})), fetched=original_total, interrupted=bool(result.get("interrupted")))
-        audit_event("classify.result", ok=payload.ok, details={"run_id": payload.run_id, "counts": payload.counts, "interrupted": payload.interrupted, "skipped_existing": skipped_existing})
-        return payload
+        return ClassifyResult(ok=True, run_id=result["run_id"], counts=dict(result.get("counts", {})), fetched=original_total, interrupted=bool(result.get("interrupted")))
 
     def review(self, limit: Optional[int]) -> ReviewResult:
         try:
@@ -498,14 +565,14 @@ def _clean_trash(args: argparse.Namespace, config_path: Path, *, always_prompt: 
     provider = _make_provider(cfg)
     provider.authenticate()
     try:
-        caps = provider.declare_capabilities()
-        if not caps.supports_permanent_delete or not hasattr(provider, "list_trash_ids") or not hasattr(provider, "empty_trash"):
+        if not _supports_clean_trash(cfg, provider):
             _emit({"ok": False, "error": f"Permanent Trash cleaning is not supported by {cfg.provider.type}"}, as_json=args.json)
             return 2
-        older_than = getattr(args, "older_than", None)
-        sender = getattr(args, "sender", None)
-        limit = getattr(args, "limit", None)
-        preview = provider.list_trash_ids(older_than_days=older_than, sender=sender, limit=limit)
+        spec = _clean_trash_spec_from_args(args)
+        older_than = spec.older_than_days
+        sender = spec.sender
+        limit = spec.limit
+        preview = _preview_clean_trash_ids(provider, spec)
         if not preview:
             _emit({"ok": True, "preview": 0, "deleted": 0, "errors": []}, as_json=args.json)
             if not args.json:
@@ -527,7 +594,7 @@ def _clean_trash(args: argparse.Namespace, config_path: Path, *, always_prompt: 
                     print("Cancelled.")
                 return 0
         audit_event("trash.clean.start", details={"preview": len(preview), "older_than_days": older_than, "limit": limit})
-        result = provider.empty_trash(older_than_days=older_than, sender=sender, limit=limit)
+        result = _delete_clean_trash(provider, spec)
     finally:
         try:
             provider.close()
@@ -564,10 +631,20 @@ Commands:
 
 def _parse_clean_trash_args(text: str) -> argparse.Namespace:
     spec = parse_clean_trash_spec(text)
-    return argparse.Namespace(
-        older_than=spec.older_than_days, sender=spec.sender, limit=spec.limit, confirm_delete=False,
-        json=False, plain=True, quiet=False, verbose=False, no_color=True,
-    )
+    argv: list[str] = []
+    if spec.older_than_days is not None:
+        argv += ["--older-than", str(spec.older_than_days)]
+    if spec.sender is not None:
+        argv += ["--sender", spec.sender]
+    if spec.limit is not None:
+        argv += ["--limit", str(spec.limit)]
+    ns = _clean_trash_args_parser().parse_args(argv)
+    ns.json = False
+    ns.plain = True
+    ns.quiet = False
+    ns.verbose = False
+    ns.no_color = True
+    return ns
 
 
 def _run_chat(args: argparse.Namespace, config_path: Path) -> int:
@@ -706,40 +783,16 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                 if args.limit is not None:
                     messages = messages[: args.limit]
             else:
-                provider_obj = _make_provider(cfg)
-                from .core.contracts import TargetFilter
-                provider_obj.authenticate()
-                try:
-                    page = provider_obj.list_targets(TargetFilter(mailbox=cfg.provider.inbox_folder, unread_only=True, max_messages=args.limit))
-                    messages = provider_obj.fetch_summaries(page.message_ids)
-                finally:
-                    try:
-                        provider_obj.close()
-                    except Exception:
-                        pass
+                messages = _fetch_provider_messages(cfg, args.limit)
             # Resume/idempotency: skip messages already classified unless explicitly requested.
             conn = connect(default_db_path())
             init_db(conn)
             original_total = len(messages)
-            filtered = []
-            skipped_existing = 0
-            for m in messages:
-                row = get_message(conn, cfg.provider.type, cfg.provider.account_id, m.message_id)
-                if row and row.get("status") == "classified":
-                    is_unknown = (row.get("category") or "").lower() == "unknown"
-                    is_error = (row.get("status") or "").lower() == "error"
-                    wants = (args.reclassify_unknown and is_unknown) or (args.reclassify_errors and is_error)
-                    if wants:
-                        filtered.append(m)
-                    else:
-                        skipped_existing += 1
-                else:
-                    # include pending/error/unseen rows when explicitly requested or never classified
-                    if row and row.get("status") == "error" and not args.reclassify_errors:
-                        skipped_existing += 1
-                    else:
-                        filtered.append(m)
-            messages = filtered
+            messages, skipped_existing = _filter_classify_messages(
+                conn, cfg, messages,
+                reclassify_unknown=bool(args.reclassify_unknown),
+                reclassify_errors=bool(args.reclassify_errors),
+            )
             conn.close()
             if not args.quiet and not args.json:
                 print(f"Classify: {len(messages)} to process ({skipped_existing} skipped, {original_total} fetched)")
@@ -778,9 +831,6 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                     runtime_note = runtime_status.detail
 
                 classifier = _make_classifier(cfg, args.llm, policy_text=policy_text)
-                conn = connect(default_db_path())
-                init_db(conn)
-                audit_event("classify.start", details={"run_id": run_id, "total": len(messages), "skipped_existing": skipped_existing, "fetched": original_total, "llm": args.llm})
                 def _progress(event, info):
                     if args.json or args.quiet or args.plain or (not sys.stdout.isatty()):
                         return
@@ -790,15 +840,22 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                         print(f"[classify] batch {done}/{total} ...")
                     elif event == "classify_batch_done":
                         print(f"[classify] done={info.get('classified',0)} errors={info.get('errors',0)} llm_calls={info.get('llm_calls',0)}")
-                result = classify_messages(conn=conn, cfg=cfg, messages=messages, classifier=classifier, tagging_mode="folders", mode="classify-dry-run", run_id=run_id, progress=_progress, overrides=overrides)
-                conn.close()
+                conn = connect(default_db_path())
+                init_db(conn)
+                try:
+                    result = _run_classify_path(
+                        conn=conn, cfg=cfg, messages=messages, classifier=classifier,
+                        run_id=run_id, llm_label=args.llm, skipped_existing=skipped_existing,
+                        fetched=original_total, progress=_progress, overrides=overrides,
+                    )
+                finally:
+                    conn.close()
 
             payload = {"ok": True, "run_id": result["run_id"], "counts": result["counts"] , "skipped_existing": skipped_existing, "fetched": original_total, "interrupted": bool(result.get("interrupted"))}
             if result.get("interrupted"):
                 payload["resume_command"] = f"python -m mailer classify --run-id {result['run_id']}"
             if runtime_note:
                 payload["local_model"] = runtime_note
-            audit_event("classify.result", ok=payload["ok"], details={"run_id": result["run_id"], "counts": result.get("counts", {}), "interrupted": bool(result.get("interrupted")), "skipped_existing": skipped_existing})
             _emit(payload, as_json=args.json)
             return 130 if result.get("interrupted") else 0
 
@@ -964,7 +1021,7 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                 "ok": True,
                 "dry_run": False,
                 "account": f"{cfg.provider.type}:{cfg.provider.account_id}",
-                "tagging_mode": "folders",
+                "tagging_mode": TAGGING_MODE,
                 "planned": len(plan),
                 "by_action": by_action,
                 "by_category": by_category,

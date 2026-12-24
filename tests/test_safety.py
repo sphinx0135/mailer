@@ -1,4 +1,4 @@
-﻿from mailer.core.models import Category, IntendedAction, NormalizedMessage
+from mailer.core.models import Category, IntendedAction, NormalizedMessage
 from mailer.core.safety import coerce_category, is_move_protected
 
 
