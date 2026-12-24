@@ -7,6 +7,8 @@ from pathlib import Path
 from mailer.core.chat import ChatPolicy, parse_action_command, parse_chat_input
 from mailer.core.config import AppConfig
 from mailer.core.engine import apply_chat_overrides, compute_intended_action
+from tests.conftest import isolated_env
+from tests.fakes.fake_gmail import FakeTrashClient
 from mailer.core.models import Category, IntendedAction
 from mailer.llm.openai_compatible import _build_prompt
 from mailer.storage.db import connect, init_db, list_pending_actions
@@ -111,10 +113,8 @@ def _run(args, cwd, env, stdin=""):
 
 
 def test_chat_cli_repl_smoke(tmp_path):
-    env = os.environ.copy()
+    env = isolated_env(tmp_path)
     env["PYTHONPATH"] = str(Path.cwd() / "src")
-    env["APPDATA"] = str(tmp_path / "appdata")
-    env["LOCALAPPDATA"] = str(tmp_path / "localappdata")
 
     assert _run(["--json", "init"], Path.cwd(), env).returncode == 0
     fixture = Path.cwd() / "tests" / "fixtures" / "sample_messages.json"
@@ -136,17 +136,6 @@ def test_cli_trash_clean_requires_confirmation_and_runs_with_flag(monkeypatch, t
     from mailer import cli
     from mailer.core.config import default_config_path
     from mailer.providers.gmail import GmailConfig, GmailProvider
-
-    class FakeTrashClient:
-        def __init__(self):
-            self.deleted = []
-
-        def list_messages(self, **kwargs):
-            return {"messages": [{"id": "m1"}]}
-
-        def delete_message_permanently(self, **kwargs):
-            self.deleted.append(kwargs)
-            return {"ok": True}
 
     fake = FakeTrashClient()
     cfg = AppConfig()
@@ -174,17 +163,6 @@ def test_chat_clean_trash_requires_typed_delete(monkeypatch, tmp_path, capsys):
     from mailer import cli
     from mailer.core.config import default_config_path
     from mailer.providers.gmail import GmailConfig, GmailProvider
-
-    class FakeTrashClient:
-        def __init__(self):
-            self.deleted = []
-
-        def list_messages(self, **kwargs):
-            return {"messages": [{"id": "m1"}]}
-
-        def delete_message_permanently(self, **kwargs):
-            self.deleted.append(kwargs)
-            return {"ok": True}
 
     fake = FakeTrashClient()
     cfg = AppConfig()

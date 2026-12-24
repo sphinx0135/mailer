@@ -3,6 +3,7 @@ from mailer.core.engine import apply_planned_actions, plan_apply
 from mailer.core.models import utc_now_iso
 from pathlib import Path
 from mailer.storage.db import connect, init_db, list_actions_for_run, upsert_message
+from tests.fakes.fake_chat_provider import RefusingProvider
 
 
 def _cfg():
@@ -44,26 +45,6 @@ def _seed(conn, cfg, message_id, category, *, intended_action="trash", status="c
         "created_at": utc_now_iso(),
         "updated_at": utc_now_iso(),
     })
-
-
-class RefusingProvider:
-    provider_name = "gmail"
-
-    def ensure_tag_destinations(self, categories):
-        return {c: c for c in categories}
-
-    def apply_action(self, request):
-        from mailer.core.contracts import ApplyActionResult
-        # simulate provider refusing a protected move (last line of defense)
-        return ApplyActionResult(
-            message_id=request.message.message_id,
-            ok=True,
-            before_location=request.message.folder,
-            after_location=request.message.folder,
-            skipped=True,
-            reason="refused: protected",
-            details={"intended_action": request.intended_action.value, "refused": "protected"},
-        )
 
 
 def test_refused_row_is_downgraded_once_and_not_replanned(tmp_path):

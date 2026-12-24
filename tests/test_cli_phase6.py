@@ -5,18 +5,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.conftest import isolated_env
+
 
 def _run(args, cwd, env):
     return subprocess.run([sys.executable, "-m", "mailer", *args], cwd=cwd, env=env, capture_output=True, text=True)
 
 
 def test_cli_init_noninteractive_and_apply_confirm_guard(tmp_path):
-    env = os.environ.copy()
+    env = isolated_env(tmp_path)
     env["PYTHONPATH"] = str(Path.cwd() / "src")
-    env["APPDATA"] = str(tmp_path / "appdata")
-    env["LOCALAPPDATA"] = str(tmp_path / "localappdata")
-    env["XDG_CONFIG_HOME"] = str(tmp_path / "cfg")
-    env["XDG_STATE_HOME"] = str(tmp_path / "state")
 
     # init in non-interactive mode
     r = _run(["--json", "init"], cwd=Path.cwd(), env=env)
@@ -59,10 +57,8 @@ def test_cli_init_noninteractive_and_apply_confirm_guard(tmp_path):
     assert r.returncode == 0
 
 def test_cli_classify_skips_already_classified(tmp_path):
-    env = os.environ.copy()
+    env = isolated_env(tmp_path)
     env["PYTHONPATH"] = str(Path.cwd() / "src")
-    env["APPDATA"] = str(tmp_path / "appdata")
-    env["LOCALAPPDATA"] = str(tmp_path / "localappdata")
     fixture = Path.cwd() / "tests" / "fixtures" / "sample_messages.json"
 
     r0 = _run(["--json", "init"], cwd=Path.cwd(), env=env)

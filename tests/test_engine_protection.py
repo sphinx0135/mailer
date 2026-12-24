@@ -4,6 +4,7 @@ from mailer.core.config import load_config
 from mailer.core.engine import apply_chat_overrides, apply_planned_actions, compute_intended_action, plan_apply
 from mailer.core.models import Category, IntendedAction, utc_now_iso
 from mailer.storage.db import connect, init_db, list_actions_for_run, upsert_message
+from tests.fakes.fake_engine_provider import RefusingByMessageIdProvider
 
 
 def _cfg():
@@ -105,28 +106,6 @@ def test_apply_chat_overrides_archive_personal_is_protected(tmp_path):
     assert counts["protected"] == 1
 
 
-class FakeGmailProvider:
-    provider_name = "gmail"
-
-    def __init__(self):
-        self.trashed = []
-        self.modified = []
-
-    def ensure_tag_destinations(self, categories):
-        return {c: c for c in categories}
-
-    def apply_action(self, request):
-        from mailer.core.safety import is_move_protected
-        from mailer.core.contracts import ApplyActionResult
-        msg = request.message
-        if request.intended_action == IntendedAction.TRASH and is_move_protected(msg, category=request.category):
-            return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=msg.folder, skipped=True, reason="refused: protected", details={"refused": "protected"})
-        if request.intended_action == IntendedAction.TRASH:
-            self.trashed.append(msg.message_id)
-            return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=msg.folder, after_location="TRASH", details={"trashed": True})
-        return ApplyActionResult(message_id=msg.message_id, ok=True, before_location=msg.folder, after_location=msg.folder)
-
-
 def test_apply_planned_actions_records_refused_not_error(tmp_path):
     db = tmp_path / "s.sqlite3"
     cfg = _cfg()
@@ -137,7 +116,7 @@ def test_apply_planned_actions_records_refused_not_error(tmp_path):
     _seed(conn, cfg, "personal", "Personal", intended_action="trash")
     conn.commit()
 
-    provider = FakeGmailProvider()
+    provider = RefusingByMessageIdProvider(refused_ids=['personal'])
     # Bypass plan_apply downgrade to exercise provider refusal + Fix 3 state transition.
     plan = [
         {"message_id": "promo", "category": "Promotions", "intended_action": "trash", "destination_folder": None, "current_location": "INBOX:promo", "subject": "s"},

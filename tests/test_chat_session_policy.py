@@ -5,69 +5,19 @@ from pathlib import Path
 from mailer.chat_repl import run_chat_repl
 from mailer.cli import CliChatRunner
 from mailer.core.config import AppConfig, save_config
-from mailer.core.models import NormalizedMessage, utc_now_iso
+from mailer.core.models import utc_now_iso
 from mailer.storage.db import connect, init_db, upsert_message
+from tests.fakes.fake_chat_provider import FakeChatProvider, make_message
 
 NOTICE = "Stored as session policy: applies to future /classify runs in this session; mailbox changes only after /apply."
-
-
-def _msg(message_id='m1', subject='Big promo sale', *, starred=False):
-    return NormalizedMessage(
-        provider='imap',
-        account_id='default',
-        message_id=message_id,
-        thread_id=None,
-        sender_address='promo@example.com',
-        sender_name='Promo',
-        subject=subject,
-        date=None,
-        folder='INBOX',
-        uidvalidity=1,
-        unread=True,
-        starred=starred,
-        important=None,
-    )
-
-
-class FakeProvider:
-    def __init__(self, messages=None, batches=None):
-        self._messages = {m.message_id: m for m in (messages or [])}
-        self._batches = list(batches or [])
-
-    def authenticate(self):
-        return None
-
-    def list_targets(self, target):
-        class Page:
-            pass
-        page = Page()
-        page.message_ids = self._batches.pop(0) if self._batches else []
-        return page
-
-    def fetch_summaries(self, ids):
-        return [self._messages[i] for i in ids if i in self._messages]
-
-    def close(self):
-        return None
-
-    def apply_action(self, request):
-        raise AssertionError('no mailbox mutation expected')
 
 
 def _make_runner(tmp_path, monkeypatch, *, messages=None, batches=None):
     cfg = AppConfig()
     cfg_path = tmp_path / 'config.json'
     save_config(cfg_path, cfg)
-    for key, sub in (
-        ('APPDATA', 'app'),
-        ('LOCALAPPDATA', 'local'),
-        ('XDG_CONFIG_HOME', 'xdgcfg'),
-        ('XDG_STATE_HOME', 'xdgstate'),
-        ('HOME', 'home'),
-    ):
-        monkeypatch.setenv(key, str(tmp_path / sub))
     from mailer import cli
-    provider = FakeProvider(messages=messages, batches=batches)
+    provider = FakeChatProvider(messages=messages, batches=batches)
     monkeypatch.setattr(cli, '_make_provider', lambda cfg: provider)
     runner = CliChatRunner(config_path=cfg_path, db_path=tmp_path / 'state.sqlite3')
     return runner, provider
@@ -111,7 +61,7 @@ def _seed_classified(db_path, message_id='m1', *, category='Promotions', intende
 
 
 def test_unfiltered_trash_with_no_classified_rows_stores_policy_for_future_classify(tmp_path, monkeypatch, capsys):
-    runner, _ = _make_runner(tmp_path, monkeypatch, messages=[_msg()], batches=[['m1']])
+    runner, _ = _make_runner(tmp_path, monkeypatch, messages=[make_message()], batches=[['m1']])
     _feed(['/trash promos', '/policy', '/classify', '/exit'], monkeypatch)
     try:
         assert run_chat_repl(runner) == 0
@@ -130,7 +80,7 @@ def test_unfiltered_trash_with_no_classified_rows_stores_policy_for_future_class
 
 
 def test_declined_apply_stores_no_policy(tmp_path, monkeypatch, capsys):
-    runner, _ = _make_runner(tmp_path, monkeypatch, messages=[_msg()], batches=[['m1']])
+    runner, _ = _make_runner(tmp_path, monkeypatch, messages=[make_message()], batches=[['m1']])
     _feed(['/classify', '/trash promos', 'NO', '/policy', '/exit'], monkeypatch)
     try:
         assert run_chat_repl(runner) == 0
@@ -149,7 +99,7 @@ def test_declined_apply_stores_no_policy(tmp_path, monkeypatch, capsys):
 
 
 def test_filtered_override_stores_no_policy(tmp_path, monkeypatch, capsys):
-    runner, _ = _make_runner(tmp_path, monkeypatch, messages=[_msg()], batches=[['m1']])
+    runner, _ = _make_runner(tmp_path, monkeypatch, messages=[make_message()], batches=[['m1']])
     _feed(['/classify', '/trash promos limit:1', 'APPLY', '/policy', '/exit'], monkeypatch)
     try:
         assert run_chat_repl(runner) == 0
