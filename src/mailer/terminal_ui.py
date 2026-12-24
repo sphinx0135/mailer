@@ -271,7 +271,11 @@ class MailerTuiApp(App[int]):
             widget = self.query_one(selector)
             widget.set_class(narrow, "narrow")
             widget.set_class(short, "short")
-        if short:
+        if short and width < 56:
+            self.query_one("#command-hints", Static).update(
+                "Read-only until /apply | /help"
+            )
+        elif short:
             self.query_one("#command-hints", Static).update(
                 "Read-only until /apply | /help /connect /login /exit"
             )

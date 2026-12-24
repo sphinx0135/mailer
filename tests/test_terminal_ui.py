@@ -38,6 +38,9 @@ def test_full_screen_ui_routes_input_and_does_not_echo_api_keys():
             await pilot.pause()
 
             assert composer.password is True
+            guide = str(app.query_one("#prompt-guide", Static).content)
+            assert "API key:" in guide
+            assert "hidden while you type" in guide
             composer.value = "private-api-key"
             await pilot.press("enter")
             await pilot.pause()

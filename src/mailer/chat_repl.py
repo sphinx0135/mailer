@@ -291,7 +291,7 @@ def _run_chat_session(
                         output_fn("No pending actions to apply.")
                         continue
                     output_fn(f"Apply {preview.pending} action(s)? type APPLY to confirm:")
-                    confirm = input_fn().strip()
+                    confirm = input_fn("Type APPLY to apply these actions: ").strip()
                     if confirm != "APPLY":
                         output_fn("Apply cancelled.")
                         continue

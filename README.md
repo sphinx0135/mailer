@@ -83,7 +83,7 @@ PowerShell users can run the same commands. If imports fail when running tests w
 ## Quick start
  
 ```bash
-mailer                      # interactive REPL; then run /login and /connect
+mailer                      # full-screen workspace; then run /login and /connect
 mailer doctor               # run configuration and runtime diagnostics
 mailer classify --limit 50  # dry run on a small batch, changes nothing
 mailer review               # see what would happen
