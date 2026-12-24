@@ -386,7 +386,8 @@ def apply_chat_overrides(
     conn,
     *,
     cfg: AppConfig,
-    overrides: dict[Category, IntendedAction],
+    overrides: dict[Category, IntendedAction] | None = None,
+    action: Optional[IntendedAction] = None,
     tagging_mode: str = "folders",
     filters: Any = None,
     selected_ids: Optional[Sequence[str]] = None,
@@ -397,8 +398,10 @@ def apply_chat_overrides(
     protected (starred/important/NEVER_ARCHIVE) moves.
     """
     counts = {"updated": 0, "protected": 0, "matched": 0}
-    extra = {"unchanged": 0, "missing_date": 0}
+    extra = {"unchanged": 0, "missing_date": 0, "skipped": 0}
     if selected_ids is not None:
+        if action is None:
+            raise ValueError("action is required when selected_ids is provided")
         by_id = {
             str(r["message_id"]): dict(r)
             for r in conn.execute(
@@ -406,12 +409,32 @@ def apply_chat_overrides(
                 (cfg.provider.type, cfg.provider.account_id),
             ).fetchall()
         }
-        action = next(iter(overrides.values()))
         for message_id in selected_ids:
             d = by_id.get(str(message_id))
             if d is None:
+                # Row was applied, skipped or otherwise left classified status since preview.
+                extra["skipped"] += 1
                 continue
             counts["matched"] += 1
+            if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE}:
+                try:
+                    cat = Category(d["category"]) if d.get("category") else Category.UNKNOWN
+                except Exception:
+                    cat = Category.UNKNOWN
+                msg = NormalizedMessage(
+                    provider=str(d.get("provider") or cfg.provider.type),
+                    account_id=str(d.get("account_id") or cfg.provider.account_id),
+                    message_id=str(d.get("message_id") or ""),
+                    subject=str(d.get("subject") or ""),
+                    sender_address=d.get("sender_address"),
+                    sender_name=d.get("sender_name"),
+                    date=d.get("date"),
+                    starred=bool(d.get("starred")),
+                    important=None if d.get("important") is None else bool(d.get("important")),
+                )
+                if is_move_protected(msg, category=cat):
+                    counts["protected"] += 1
+                    continue
             if str(d.get("intended_action") or "") == action.value:
                 extra["unchanged"] += 1
                 continue
@@ -433,7 +456,7 @@ def apply_chat_overrides(
             cat = Category(d["category"]) if d.get("category") else Category.UNKNOWN
         except Exception:
             cat = Category.UNKNOWN
-        action = overrides.get(cat)
+        action = (overrides or {}).get(cat)
         if action is None:
             continue
         if filters is not None and getattr(filters, "category", None) != cat:
@@ -469,8 +492,6 @@ def apply_chat_overrides(
         )
         counts["updated"] += 1
     conn.commit()
-    if filters is None and selected_ids is None:
-        return counts
     return {**counts, **extra}
 
 

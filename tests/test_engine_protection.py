@@ -84,7 +84,7 @@ def test_apply_chat_overrides_skips_protected_and_moves_unprotected(tmp_path):
     conn.commit()
 
     counts = apply_chat_overrides(conn, cfg=cfg, overrides={Category.PROMOTIONS: IntendedAction.TRASH, Category.PERSONAL: IntendedAction.TAG_AND_ARCHIVE}, tagging_mode="folders")
-    assert counts == {"updated": 1, "protected": 2, "matched": 3}
+    assert counts == {"updated": 1, "protected": 2, "matched": 3, "unchanged": 0, "missing_date": 0, "skipped": 0}
 
     rows = {r["message_id"]: r["intended_action"] for r in conn.execute("SELECT message_id,intended_action FROM messages").fetchall()}
     assert rows["promo"] == "trash"

@@ -440,7 +440,7 @@ class CliChatRunner:
             counts = {k: int(v) for k, v in preview["counts"].items()}
             if not selected_ids:
                 return OverrideApplyResult(ok=True, action=action.value, category=filters.category.value, filters=filters.as_dict(), counts=counts)
-            apply_counts = apply_chat_overrides(conn, cfg=cfg, overrides={filters.category: action}, selected_ids=selected_ids)
+            apply_counts = apply_chat_overrides(conn, cfg=cfg, action=action, selected_ids=selected_ids)
             conn.commit()
             audit_event("chat.override", details={"action": action.value, "category": filters.category.value, "filters": filters.as_dict(), "counts": {**counts, "updated": int(apply_counts.get("updated", 0))}})
             out = {**counts, **{k: int(v) for k, v in apply_counts.items()}}

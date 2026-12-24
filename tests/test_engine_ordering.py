@@ -91,7 +91,7 @@ def test_preview_and_apply_select_same_rows(tmp_path):
 
     f = Filters(limit=2)
     preview = preview_chat_overrides(conn, cfg=cfg, action=IntendedAction.TRASH, filters=f)
-    counts = apply_chat_overrides(conn, cfg=cfg, overrides={Category.PROMOTIONS: IntendedAction.TRASH}, filters=f, selected_ids=preview['selected_ids'])
+    counts = apply_chat_overrides(conn, cfg=cfg, action=IntendedAction.TRASH, filters=f, selected_ids=preview['selected_ids'])
     assert counts['updated'] == 2
     rows = {r['message_id']: r['intended_action'] for r in conn.execute('SELECT message_id,intended_action FROM messages').fetchall()}
     assert rows['m_fri'] == 'trash'

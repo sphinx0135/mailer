@@ -90,7 +90,7 @@ def test_apply_chat_overrides_only_updates_pending_unprotected(tmp_path, monkeyp
     conn.commit()
 
     counts = apply_chat_overrides(conn, cfg=cfg, overrides={Category.PROMOTIONS: IntendedAction.TRASH})
-    assert counts == {"updated": 1, "protected": 1, "matched": 2}
+    assert counts == {"updated": 1, "protected": 1, "matched": 2, "unchanged": 0, "missing_date": 0, "skipped": 0}
     pending = list_pending_actions(conn, cfg.provider.type, cfg.provider.account_id)
     by_id = {p["message_id"]: p for p in pending}
     assert set(by_id) == {"m1", "m2"}
