@@ -110,6 +110,9 @@ def run_chat_repl(runner: ChatRunner, *, default_limit: Optional[int] = None) ->
                             + (f", {counts.get('unchanged',0)} unchanged" if counts.get("unchanged") else "")
                             + (f", {counts.get('missing_date',0)} missing-date excluded" if counts.get("missing_date") else "")
                         )
+                        if not filters.is_filtered:
+                            policy.set_override(filters.category, action)
+                            print("Stored as session policy: applies to future /classify runs in this session; mailbox changes only after /apply.")
                         continue
                     print("Plan only: nothing in the mailbox changes until /apply.")
                     target = counts.get('selected', counts.get('eligible', 0)) if filters.is_filtered else counts.get('eligible', 0)
