@@ -299,11 +299,9 @@ def _matches_filters(row: dict[str, Any], filters: Any, *, now=None) -> tuple[bo
         dt = _parse_message_date(row.get("date"))
         if dt is None:
             return False, True
-        now = now or datetime.now(timezone.utc)
-        if dt.tzinfo is None:
-            # assume UTC for naive parsed dates
-            dt = dt.replace(tzinfo=timezone.utc)
-        age_days = (now - dt.astimezone(timezone.utc)).total_seconds() / 86400.0
+        now = _normalize_dt_utc(now or datetime.now(timezone.utc))
+        dt = _normalize_dt_utc(dt)
+        age_days = (now - dt).total_seconds() / 86400.0
         newer = getattr(filters, "newer_than_days", None)
         older = getattr(filters, "older_than_days", None)
         if newer is not None and age_days > float(newer):
@@ -311,6 +309,23 @@ def _matches_filters(row: dict[str, Any], filters: Any, *, now=None) -> tuple[bo
         if older is not None and age_days < float(older):
             return False, False
     return True, False
+
+
+def _normalize_dt_utc(dt: Any):
+    from datetime import timezone
+    if dt is None:
+        return None
+    if getattr(dt, "tzinfo", None) is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _date_sort_key(raw: object, message_id: str):
+    from datetime import datetime
+
+    dt = _normalize_dt_utc(_parse_message_date(raw))
+    # missing/unparseable dates sort last
+    return (1 if dt is None else 0, dt or _normalize_dt_utc(datetime.max), str(message_id))
 
 
 def preview_chat_overrides(
@@ -325,11 +340,11 @@ def preview_chat_overrides(
 
     now = datetime.now(timezone.utc)
     rows = conn.execute(
-        "SELECT * FROM messages WHERE provider=? AND account_id=? AND status='classified' AND category=? ORDER BY COALESCE(date,'') ASC, message_id ASC",
+        "SELECT * FROM messages WHERE provider=? AND account_id=? AND status='classified' AND category=?",
         (cfg.provider.type, cfg.provider.account_id, filters.category.value),
     ).fetchall()
     counts = {"matched": 0, "protected": 0, "unchanged": 0, "missing_date": 0, "eligible": 0, "selected": 0}
-    selected_ids: list[str] = []
+    eligible_rows: list[dict[str, Any]] = []
     for row in rows:
         d = dict(row)
         matches, missing_date = _matches_filters(d, filters, now=now)
@@ -357,10 +372,11 @@ def preview_chat_overrides(
             counts["unchanged"] += 1
             continue
         counts["eligible"] += 1
-        limit = getattr(filters, "limit", None)
-        if limit is not None and len(selected_ids) >= limit:
-            continue
-        selected_ids.append(str(d["message_id"]))
+        eligible_rows.append(d)
+
+    eligible_rows.sort(key=lambda d: _date_sort_key(d.get("date"), str(d.get("message_id") or "")))
+    limit = getattr(filters, "limit", None)
+    selected_ids = [str(d["message_id"]) for d in (eligible_rows[:limit] if limit is not None else eligible_rows)]
     counts["selected"] = len(selected_ids)
     counts["limited"] = counts["eligible"] - counts["selected"]
     return {"counts": counts, "selected_ids": selected_ids}
