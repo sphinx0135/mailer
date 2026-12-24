@@ -244,8 +244,7 @@ class CliChatRunner:
         self.verbose = verbose
         self.no_color = no_color
         self.llm = llm
-        self._runtime = None
-        self._runtime_model = None
+        self._closed = False
 
     def _cfg(self):
         return _load_or_init_config(self.config_path)
@@ -256,12 +255,9 @@ class CliChatRunner:
         return conn
 
     def close(self) -> None:
-        if self._runtime is not None:
-            try:
-                self._runtime.stop()
-            except Exception:
-                pass
-            self._runtime = None
+        # Adapter opens/closes config, DB connections and provider handles per call;
+        # it owns no managed runtime (decisions 1A/2A) and no persistent handles.
+        self._closed = True
 
     def _emit_progress_noop(self, event, info):
         return None
