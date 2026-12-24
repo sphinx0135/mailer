@@ -1,131 +1,216 @@
 # Mailer
-
-Mailer is a spec-driven CLI for inbox triage. It classifies messages, shows you a reviewable plan, and only applies mailbox changes when you explicitly confirm.
-
+ 
+Mailer is a command-line tool for triaging a large inbox. It classifies your messages, shows you a plan you can review, and changes your mailbox **only after you explicitly confirm**. Everything is undoable except permanently emptying Trash.
+ 
+> **Status: early preview (v0.1.0).** IMAP is the most complete path. Gmail and Microsoft Graph are included but have not yet been validated against live accounts. Try Mailer on a test account, or a small slice of mail, before pointing it at an inbox you care about. See [Status](#status).
+ 
 ## Features
-
-- **Inbox classification**: categorize messages (rules/cache/LLM) and store decisions locally.
-- **Chat/agent mode**: plain terminal REPL (`mailer chat`) where plain text sets triage policy and slash commands give exact control; the LLM classifies only and never writes replies.
-- **Safe apply flow**: dry-run/review first, then apply with explicit confirmation.
-- **Undo/audit trail**: applied actions are recorded locally so runs can be inspected and undone.
-- **Provider support**:
-  - **IMAP**: supported (classify/review/apply/undo flow).
-  - **Gmail / Microsoft Graph**: in progress (provider wiring + batch-safe apply groundwork; live OAuth/API testing pending).
-- **LLM options**: mock classifier, OpenAI-compatible endpoint, or local Ollama runtime (managed one-shot session).
-- **Local-first state**: config/state/audit stored on your machine; no secrets or message bodies committed to the repo.
-
+ 
+- **Classification:** sorts messages into a fixed set of categories (rules, a sender cache, and an AI model when needed) and stores the decisions locally.
+- **Review first:** classifying never touches your mailbox. You read the plan, then apply it.
+- **Safe apply and undo:** applying needs an explicit confirmation, every action is recorded locally, and a run can be undone.
+- **Protected mail:** starred or important messages, and anything categorized Personal, Needs-Action or Unknown, are never archived, moved or trashed. This is enforced when the plan is built and again at the provider.
+- **Chat mode:** `mailer chat` is a plain terminal REPL where plain text sets your triage policy and slash commands give exact control, including bulk clean-up with filters. The AI only classifies. It never writes replies or sends mail.
+- **Providers:**
+  - **IMAP:** supported (classify, review, apply, undo).
+  - **Gmail:** implemented (labels, batching, Trash), live testing pending.
+  - **Microsoft Graph:** implemented at a basic level, hardening pending.
+- **AI options:** a mock classifier, any OpenAI-compatible endpoint, or a local Ollama model (optionally a managed, one-shot Ollama session).
+- **Local-first:** config, state and the audit trail stay on your machine. No telemetry.
+ 
 ## How it works
-
-1. **Connect/read** messages from a provider (or fixture input for dry runs).
-2. **Classify** each message using sender rules/cache and an LLM when needed.
-3. **Plan** intended actions (tag/archive/trash/no-op) without changing the mailbox.
-4. **Review** the plan/report (`review`, `report`, `explain`).
-5. **Apply** only after confirmation (--confirm-apply or typing APPLY).
-6. **Undo** a run if needed using the recorded action log.
-
-Safety defaults: no mailbox mutations during dry-run/classify planning; destructive/bulk actions require explicit confirmation.
-
+ 
+1. **Read** messages from your mail provider.
+2. **Classify** each message using sender rules and cache first, and an AI model only when needed.
+3. **Plan** intended actions (tag, archive, trash, or leave alone) without changing the mailbox.
+4. **Review** the plan with `review`, `report` and `explain`.
+5. **Apply** only after confirmation (`--confirm-apply`, or typing `APPLY` in chat).
+6. **Undo** a run if needed, using the recorded action log.
+ 
+## Categories
+ 
+| Category | Meaning | Moved out of the inbox? |
+|---|---|---|
+| Needs-Action | Needs a reply or a task from you | Never |
+| Personal | Real people writing to you | Never |
+| Unknown | Low confidence or unparseable | Never |
+| Finance | Bills, statements, bank alerts | No (labeled only) |
+| Travel | Itineraries, bookings | No (labeled only) |
+| Receipts | Purchase confirmations, invoices | Yes |
+| Notifications | App and service alerts | Yes |
+| Newsletters | Subscribed content | Yes |
+| Promotions | Marketing and sales | Yes |
+| Social | Social network notifications | Yes |
+ 
 ## Requirements
-
-- Python 3.11+ (for running from source)
-- Windows + Git Bash (for the included build script)
-- PyInstaller (for building the executable)
-- Inno Setup 6/7 (for building the setup.exe installer)
-
-## Run from source
-
-`powershell
+ 
+- Python 3.11 or newer (to run from source)
+- A mail account: IMAP with an app password (the easiest start), or Gmail or Microsoft with your own OAuth app
+- Optional: [Ollama](https://ollama.com) for local AI
+- To build the Windows installer: Windows, Git Bash, PyInstaller, Inno Setup 6 or 7
+ 
+## Install and run from source
+ 
+```bash
 git clone <your-repo-url>
 cd mailer
 python -m pip install -e .
-="src"
-python -m pytest -q
 python -m mailer --help
-`
-
-## Build your own Windows app/installer
-
-Install build tools:
-
-`powershell
+```
+ 
+Optional provider extras:
+ 
+```bash
+python -m pip install -e ".[gmail]"
+python -m pip install -e ".[graph]"
+```
+ 
+Run the tests:
+ 
+```bash
+python -m pip install pytest
+python -m pytest -q
+```
+ 
+PowerShell users can run the same commands. If imports fail when running tests without an editable install, set `PYTHONPATH` to `src` first (`$env:PYTHONPATH = "src"`).
+ 
+## Quick start
+ 
+```bash
+mailer init                 # setup wizard
+mailer doctor               # check config, provider and AI connectivity
+mailer classify --limit 50  # dry run on a small batch, changes nothing
+mailer review               # see what would happen
+mailer report               # summary by category
+mailer apply --confirm-apply
+mailer undo <run_id>        # reverse a run
+```
+ 
+(From source, replace `mailer` with `python -m mailer`.)
+ 
+Start with a small `--limit`, read the review, and only then apply.
+ 
+### Classifier options
+ 
+```bash
+mailer classify --llm mock                          # no AI, for testing
+mailer classify --llm openai_compatible             # any OpenAI-compatible endpoint
+mailer classify --llm ollama_external               # an Ollama server you already run
+mailer classify --use-local-model --llm-model <m>   # start a managed Ollama for this command only
+```
+ 
+Useful flags: `--run-id` to resume an interrupted run, `--reclassify-unknown` and `--reclassify-errors` to retry, `--input-json` to classify from a fixture file with no mailbox access.
+ 
+### Other commands
+ 
+```bash
+mailer explain <message_id>   # why a message got its category
+mailer rules list             # sender rules (manage the sender cache)
+mailer accounts               # configured accounts
+mailer config show            # config location and values
+mailer version
+```
+ 
+Global flags: `--json`, `--plain`, `--no-color`, `--quiet`, `--verbose`.
+ 
+## Chat mode
+ 
+```bash
+mailer chat
+```
+ 
+Plain text becomes a triage instruction for the next `/classify`. Slash commands do exact things:
+ 
+| Command | What it does |
+|---|---|
+| `/classify` | Fetch and classify pending messages with the current policy |
+| `/review` | List pending actions (changes nothing) |
+| `/report` | Show a classification summary |
+| `/apply` | Apply pending mailbox actions (type `APPLY` to confirm) |
+| `/undo <run_id>` | Undo a previous apply run |
+| `/trash <category> [filters]` | Plan moving matching mail to Trash (type `APPLY`) |
+| `/archive <category> [filters]` | Plan archiving (type `APPLY`) |
+| `/tag <category> [filters]` | Plan tag-only (y/N) |
+| `/keep <category> [filters]` | Plan leaving mail alone (y/N) |
+| `/clean-trash [opts]` | Permanently empty Trash (type `DELETE`, irreversible) |
+| `/policy`, `/clear` | Show or clear current instructions and overrides |
+| `/help`, `/exit` | Help and quit |
+ 
+Filters: `from:<text>`, `subject:<text>`, `newer-than:<days>`, `older-than:<days>`, `limit:<n>`. Quote values with spaces, for example `from:"daily deals"`.
+ 
+Example:
+ 
+```text
+/trash promotions older-than:30 limit:200
+```
+ 
+Each override first shows how many messages matched, how many are protected, how many are unchanged and how many are eligible. Confirming only **updates the plan**. Nothing in your mailbox changes until you run `/apply`. An unfiltered `/trash promotions` also stays active as a session rule for later `/classify` runs.
+ 
+## Connecting a mail account
+ 
+**IMAP (easiest):** use your provider's IMAP host and an app-specific password. Many providers no longer accept your normal account password. Run `mailer init` and follow the prompts, then `mailer doctor`.
+ 
+**Gmail:** you create your own Google OAuth client, so permission is granted to your own project only.
+ 
+1. In the [Google Cloud Console](https://console.cloud.google.com), create or pick a project and enable the **Gmail API**.
+2. Configure the OAuth consent screen (Google Auth platform). For personal use choose **External** and add yourself as a test user.
+3. Create an OAuth client of type **Desktop app** and download the JSON as `credentials.json`.
+4. Point Mailer at that file (run `mailer init`, then check with `mailer doctor`). On first use a browser window asks you to approve access.
+ 
+Mailer requests the full `https://mail.google.com/` scope so it can permanently empty Trash. Google treats this as a restricted scope. While your OAuth app is in "testing" mode, authorization may expire after a short period (commonly 7 days) and you will need to approve again.
+ 
+**Microsoft (Outlook / Microsoft 365):** install the `graph` extra and register your own Microsoft app. Support is basic and still being hardened.
+ 
+## Safety and privacy
+ 
+- Classifying and review never change your mailbox. Applying requires explicit confirmation.
+- Protected mail (starred, important, Personal, Needs-Action, Unknown) is never archived, moved or trashed, even if a plan or chat command asks for it.
+- Routine triage can move low-value mail to Trash, which is a soft delete you can undo. `mailer trash clean` and `/clean-trash` **permanently** delete what is in Trash, require typing `DELETE`, and cannot be undone.
+- Mailer never sends, replies to, forwards, or marks mail as read.
+- With a remote AI endpoint, sender, subject and optional preview text are sent to that provider. A local Ollama model keeps everything on your machine.
+- A managed Ollama instance (`--use-local-model`) listens only on localhost, starts for the command, and stops when it ends. An Ollama you already run is treated as read-only and is never stopped or reconfigured.
+- Never commit OAuth credentials, tokens, message content, or the local state database.
+ 
+## Configuration and local data
+ 
+- Config: `%APPDATA%\mailer\config.json` (Windows), `~/.config/mailer/config.json` (Linux, macOS)
+- State database: `%LOCALAPPDATA%\mailer\state.sqlite3` (Windows), `~/.local/state/mailer/state.sqlite3` (Linux, macOS)
+- Secrets: environment variables or the OS keyring, never the repo
+ 
+`mailer config show` prints the paths in use.
+ 
+## Windows app and installer
+ 
+Install the build tools:
+ 
+```powershell
 python -m pip install pyinstaller
 winget install --id JRSoftware.InnoSetup -e
-`
-
-Build (from Git Bash):
-
-`bash
+```
+ 
+Build from Git Bash:
+ 
+```bash
 bash ./build.sh
-`
-
-What build.sh does:
-- runs checks/tests (pytest)
-- builds dist/mailer.exe (PyInstaller one-file)
-- builds dist/installer/mailer-Setup.exe (Inno Setup)
-
-Installer behavior (per-user, no admin required):
-- installs to %LOCALAPPDATA%\Programs\mailer
-- optionally adds mailer to your user PATH
-- registers app path for uninstall/launch
-- uninstall can optionally remove local mailer config/state data
-
-If ISCC.exe is not found after installing Inno Setup, reopen your terminal and run the build again.
-
-## Usage
-
-Initialize config and check environment:
-
-`powershell
-python -m mailer init
-python -m mailer doctor --json
-`
-
-Classify and review (safe/dry-run flow):
-
-`powershell
-python -m mailer classify --dry-run --json
-python -m mailer review --json
-python -m mailer report --json
-python -m mailer explain <message_id> --json
-`
-
-Apply and undo:
-
-`powershell
-python -m mailer apply --confirm-apply
-python -m mailer undo <run_id>
-`
-
-Other useful commands:
-
-`powershell
-python -m mailer rules list
-python -m mailer accounts
-python -m mailer config show
-python -m mailer version
-`
-
-## Configuration & local data
-
-- Config: %APPDATA%\mailer\config.json (Windows) / ~/.config/mailer/config.json
-- State DB: %LOCALAPPDATA%\mailer\state.sqlite3 (Windows) / ~/.local/state/mailer/state.sqlite3
-- Secrets: use env vars / OS keyring (do not store secrets in the repo)
-
-Optional provider extras (for Phase 7 work):
-
-`powershell
-python -m pip install -e .[gmail]
-python -m pip install -e .[graph]
-`
-
-## Safety & privacy
-
-- Apply requires explicit confirmation.
-- Dry-run modes do not mutate your mailbox.
-- Do not commit secrets, OAuth tokens, message content, or local DB/state files.
-- Routine triage tags, archives, and can move low-value mail to provider Trash (soft delete, reversible with undo). `mailer trash clean` (or `/clean-trash`) permanently empties Trash and requires typing `DELETE` to confirm; it cannot be undone.
-- Gmail uses the full `https://mail.google.com/` OAuth scope so `trash clean` can call `messages.delete`, plus batch-friendly label actions.
-
+```
+ 
+`build.sh` runs the tests, builds `dist/mailer.exe` (PyInstaller one-file), then builds `dist/installer/mailer-Setup.exe` (Inno Setup).
+ 
+The installer is per-user and needs no admin rights. It installs to `%LOCALAPPDATA%\Programs\mailer`, can add Mailer to your user PATH, registers an app path, and on uninstall can optionally remove your local config and state data.
+ 
+If `ISCC.exe` is not found after installing Inno Setup, reopen your terminal and build again.
+ 
 ## Status
-
-Active development. IMAP flow is the most complete path today; Gmail/Graph live OAuth and real-world quota/rate-limit validation are still pending.
+ 
+Active development. Current state:
+ 
+- **Working:** IMAP flow, classification pipeline, sender cache, chat mode, protected-mail guards, undo and audit trail, managed Ollama for one-shot `classify`.
+- **Pending:** live Gmail OAuth and quota testing, Microsoft Graph hardening, Windows installer verification on more machines.
+- **Chat mode** does not start a managed Ollama instance. Use `mailer classify --use-local-model` for that.
+ 
+See `RELEASE_NOTES.md` for what's in this version.
+ 
+## License
+ 
+MIT. See `LICENSE`.
+ 
