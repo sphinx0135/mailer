@@ -451,3 +451,9 @@ def build_gmail_api_client(config: GmailConfig):
 
     service = build("gmail", "v1", credentials=creds, cache_discovery=False)
     return _GoogleApiGmailClient(service)
+
+
+def verify_gmail_connection(config: GmailConfig) -> None:
+    provider = GmailProvider(config)
+    provider.authenticate()
+    provider.list_targets(TargetFilter(unread_only=False, max_messages=1))

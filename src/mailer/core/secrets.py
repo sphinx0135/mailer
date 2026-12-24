@@ -47,3 +47,32 @@ def set_secret_in_keyring(*, account_id: str, username: str, secret: str) -> Non
     except Exception as e:  # pragma: no cover
         raise SecretError("keyring package/backend is not available") from e
     keyring.set_password(SERVICE_NAME, f"{account_id}:{username}", secret)
+
+
+def get_llm_api_key(*, provider: str, env_name: str) -> Optional[str]:
+    env_val = os.environ.get(env_name)
+    if env_val:
+        return env_val
+
+    try:
+        import keyring  # type: ignore
+    except ImportError:
+        return None
+
+    try:
+        return keyring.get_password(SERVICE_NAME, f"llm:{provider}")
+    except Exception as e:
+        raise SecretError("Could not read the LLM API key from the OS keyring.") from e
+
+
+def store_llm_api_key(*, provider: str, secret: str) -> None:
+    if not secret:
+        raise SecretError("LLM API key cannot be empty.")
+    try:
+        import keyring  # type: ignore
+    except ImportError as e:  # pragma: no cover - dependency is installed with Mailer
+        raise SecretError("OS keyring support is unavailable; install the keyring package.") from e
+    try:
+        keyring.set_password(SERVICE_NAME, f"llm:{provider}", secret)
+    except Exception as e:
+        raise SecretError("Could not store the LLM API key in the OS keyring.") from e

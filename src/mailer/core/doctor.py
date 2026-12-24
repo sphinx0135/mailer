@@ -66,9 +66,24 @@ def run_doctor(cfg: AppConfig) -> dict[str, Any]:
             checks.append(DoctorCheck("imap_auth", False, str(e)))
         except Exception as e:
             checks.append(DoctorCheck("imap_auth", False, f"{type(e).__name__}: {e}"))
-    elif cfg.provider.type in {"gmail", "graph"}:
-        checks.append(DoctorCheck("provider_adapter", True, f"{cfg.provider.type} adapter skeleton present (OAuth/client wiring pending)")) 
-        checks.append(DoctorCheck("provider_auth", False, f"{cfg.provider.type} OAuth/client configuration not wired in CLI yet")) 
+    elif cfg.provider.type == "gmail":
+        try:
+            from ..providers.gmail import GmailConfig, verify_gmail_connection
+
+            verify_gmail_connection(
+                GmailConfig(
+                    account_id=cfg.provider.account_id,
+                    credentials_file=cfg.provider.gmail_credentials_file,
+                    token_file=cfg.provider.gmail_token_file,
+                    user_id=cfg.provider.gmail_user_id or "me",
+                )
+            )
+            checks.append(DoctorCheck("provider_auth", True, "Gmail OAuth authenticated; inbox access confirmed"))
+        except Exception as e:
+            checks.append(DoctorCheck("provider_auth", False, f"{type(e).__name__}: {e}"))
+    elif cfg.provider.type == "graph":
+        checks.append(DoctorCheck("provider_adapter", True, "graph adapter skeleton present (OAuth/client wiring pending)"))
+        checks.append(DoctorCheck("provider_auth", False, "graph OAuth/client configuration not wired in CLI yet"))
     else:
         checks.append(DoctorCheck("provider_supported", False, f"{cfg.provider.type} adapter not implemented yet"))
 

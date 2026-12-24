@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Optional
+import getpass
+from typing import Callable, Optional
 
 from .core.chat import (
     ChatPolicy,
@@ -15,6 +16,8 @@ from .core.models import IntendedAction
 
 _CHAT_HELP = """\
 Commands:
+  /connect                     Configure the LLM provider and model
+  /login                       Connect a Gmail account with OAuth
   <plain text>                 Add a triage instruction/policy for /classify (no reply writing)
   /classify                    Fetch and classify pending messages with current policy
   /review                      List pending actions (dry-run)
@@ -35,25 +38,85 @@ Commands:
 """
 
 
-def _render_progress(event: str, info: dict) -> None:
+def _render_progress(
+    event: str,
+    info: dict,
+    output_fn: Callable[..., None] = print,
+) -> None:
     if event == "llm_batch_start":
-        print(f"[classify] LLM batch {info.get('index', 0) + 1} ({info.get('batch_size', 0)} messages)...")
+        output_fn(f"[classify] LLM batch {info.get('index', 0) + 1} ({info.get('batch_size', 0)} messages)...")
     elif event == "apply_item_done":
-        print(f"[apply] {info.get('index',0)+1}/{info.get('total',0)} {info.get('message_id')} -> {info.get('status')}")
+        output_fn(f"[apply] {info.get('index',0)+1}/{info.get('total',0)} {info.get('message_id')} -> {info.get('status')}")
 
 
-def run_chat_repl(runner: ChatRunner, *, default_limit: Optional[int] = None) -> int:
+def run_chat_repl(
+    runner: ChatRunner,
+    *,
+    default_limit: Optional[int] = None,
+    on_connect: Optional[Callable[..., int]] = None,
+    on_login: Optional[Callable[..., int]] = None,
+    use_tui: bool = False,
+    status_text: str = "Mail not configured | Model not configured",
+    status_provider: Optional[Callable[[], str]] = None,
+) -> int:
+    if use_tui:
+        from .terminal_ui import run_terminal_chat
+
+        def session(input_fn, output_fn, password_fn, refresh_status):
+            return _run_chat_session(
+                runner,
+                default_limit=default_limit,
+                on_connect=on_connect,
+                on_login=on_login,
+                input_fn=input_fn,
+                output_fn=output_fn,
+                password_fn=password_fn,
+                refresh_status=refresh_status,
+                show_banner=False,
+            )
+
+        return run_terminal_chat(
+            session,
+            status_text=status_text,
+            status_provider=status_provider,
+        )
+    return _run_chat_session(
+        runner,
+        default_limit=default_limit,
+        on_connect=on_connect,
+        on_login=on_login,
+        input_fn=input,
+        output_fn=print,
+        password_fn=getpass.getpass,
+        refresh_status=lambda: None,
+        show_banner=True,
+    )
+
+
+def _run_chat_session(
+    runner: ChatRunner,
+    *,
+    default_limit: Optional[int],
+    on_connect: Optional[Callable[..., int]],
+    on_login: Optional[Callable[..., int]],
+    input_fn: Callable[..., str],
+    output_fn: Callable[..., None],
+    password_fn: Callable[[str], str],
+    refresh_status: Callable[[], None],
+    show_banner: bool,
+) -> int:
     policy = ChatPolicy()
-    print("mailer chat - type /help for commands, /exit to quit")
+    if show_banner:
+        output_fn("mailer chat - type /help for commands, /exit to quit")
     try:
         while True:
             try:
-                line = input("mailer> ")
+                line = input_fn("mailer> ")
             except EOFError:
-                print()
+                output_fn()
                 return 0
             except KeyboardInterrupt:
-                print()
+                output_fn()
                 return 130
 
             cmd = parse_chat_input(line)
@@ -64,47 +127,62 @@ def run_chat_repl(runner: ChatRunner, *, default_limit: Optional[int] = None) ->
                 if kind == "exit":
                     return 0
                 if kind == "help":
-                    print(_CHAT_HELP, end="")
+                    output_fn(_CHAT_HELP, end="")
+                    continue
+                if kind in {"connect", "login"}:
+                    if cmd.arg:
+                        output_fn(f"Usage: /{kind}")
+                        continue
+                    setup = on_connect if kind == "connect" else on_login
+                    if setup is None:
+                        output_fn(f"/{kind} is unavailable in this session.")
+                    else:
+                        if setup(
+                            input_fn=input_fn,
+                            output_fn=output_fn,
+                            password_fn=password_fn,
+                        ) == 0:
+                            refresh_status()
                     continue
                 if kind == "instruction":
                     policy.add_instruction(cmd.arg)
-                    print(f"Instruction added ({len(policy.instructions)} total).")
+                    output_fn(f"Instruction added ({len(policy.instructions)} total).")
                     continue
                 if kind == "policy":
                     if not policy.instructions and not policy.overrides:
-                        print("No instructions or overrides in this session.")
+                        output_fn("No instructions or overrides in this session.")
                     else:
                         for text in policy.instructions:
-                            print(f"instruction: {text}")
+                            output_fn(f"instruction: {text}")
                         for cat, action in sorted(policy.overrides.items(), key=lambda kv: kv[0].value):
-                            print(f"override: {cat.value} -> {action.value}")
+                            output_fn(f"override: {cat.value} -> {action.value}")
                     continue
                 if kind == "clear":
                     policy.clear()
-                    print("Session policy cleared.")
+                    output_fn("Session policy cleared.")
                     continue
 
                 if kind == "set_action":
                     try:
                         action, filters = parse_action_command(cmd.arg)
                     except ValueError as e:
-                        print(str(e))
+                        output_fn(str(e))
                         continue
                     preview = runner.preview_override(action, filters)
                     if not preview.ok:
-                        print(preview.error or "Override preview failed.")
+                        output_fn(preview.error or "Override preview failed.")
                         continue
                     counts = preview.counts
                     if filters.is_filtered:
-                        print(
+                        output_fn(
                             f"Preview ({filters.describe()} -> {action.value}): "
                             f"matched={counts.get('matched',0)} protected={counts.get('protected',0)} unchanged={counts.get('unchanged',0)} "
                             f"missing_date={counts.get('missing_date',0)} eligible={counts.get('eligible',0)}"
                         )
                         if counts.get("limited", 0) > 0 and filters.limit is not None:
-                            print(f"limited to {counts.get('selected',0)} of {counts.get('eligible',0)}")
+                            output_fn(f"limited to {counts.get('selected',0)} of {counts.get('eligible',0)}")
                     if counts.get("eligible", 0) == 0:
-                        print(
+                        output_fn(
                             f"{filters.category.value} -> {action.value}: 0 pending message(s) updated"
                             + (f", {counts.get('protected',0)} protected" if counts.get("protected") else "")
                             + (f", {counts.get('unchanged',0)} unchanged" if counts.get("unchanged") else "")
@@ -112,143 +190,143 @@ def run_chat_repl(runner: ChatRunner, *, default_limit: Optional[int] = None) ->
                         )
                         if not filters.is_filtered:
                             policy.set_override(filters.category, action)
-                            print("Stored as session policy: applies to future /classify runs in this session; mailbox changes only after /apply.")
+                            output_fn("Stored as session policy: applies to future /classify runs in this session; mailbox changes only after /apply.")
                         continue
-                    print("Plan only: nothing in the mailbox changes until /apply.")
+                    output_fn("Plan only: nothing in the mailbox changes until /apply.")
                     target = counts.get('selected', counts.get('eligible', 0)) if filters.is_filtered else counts.get('eligible', 0)
                     if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE}:
-                        confirm = input(f"Type APPLY to rewrite {target} message(s): ").strip()
+                        confirm = input_fn(f"Type APPLY to rewrite {target} message(s): ").strip()
                         confirmed = confirm == "APPLY"
                     else:
-                        confirm = input(f"Rewrite {target} message(s)? [y/N]: ").strip().lower()
+                        confirm = input_fn(f"Rewrite {target} message(s)? [y/N]: ").strip().lower()
                         confirmed = confirm in {"y", "yes"}
                     if not confirmed:
-                        print("Aborted. No changes made.")
+                        output_fn("Aborted. No changes made.")
                         continue
                     applied = runner.apply_override(action, filters, confirmed=True)
                     if not applied.ok:
-                        print(applied.error or "Override failed.")
+                        output_fn(applied.error or "Override failed.")
                         continue
                     ac = applied.counts
                     if not filters.is_filtered and ac.get("updated", 0) > 0:
                         policy.set_override(filters.category, action)
-                    print(
+                    output_fn(
                         f"{filters.category.value} -> {action.value}: {ac.get('updated',0)} pending message(s) updated"
                         + (f", {ac.get('protected',0)} protected" if ac.get("protected") else "")
                         + (f", {ac.get('unchanged',0)} unchanged" if ac.get("unchanged") else "")
                         + (f", {ac.get('missing_date',0)} missing-date excluded" if ac.get("missing_date") else "")
                     )
                     if ac.get("updated", 0) != counts.get("selected", counts.get("eligible", 0)):
-                        print(f"Note: preview expected {counts.get('selected', counts.get('eligible',0))}, applied {ac.get('updated',0)}.")
+                        output_fn(f"Note: preview expected {counts.get('selected', counts.get('eligible',0))}, applied {ac.get('updated',0)}.")
                     if action == IntendedAction.TRASH and ac.get("updated", 0) > 0:
-                        print("Gmail Trash is soft-delete (reversible with /undo); run /review then /apply.")
+                        output_fn("Gmail Trash is soft-delete (reversible with /undo); run /review then /apply.")
                     continue
 
                 if kind == "clean_trash":
                     try:
                         spec = parse_clean_trash_spec(cmd.arg)
                     except ValueError as e:
-                        print(str(e))
+                        output_fn(str(e))
                         continue
                     preview = runner.preview_clean_trash(spec)
                     if not preview.ok:
-                        print(preview.error or "Trash preview failed.")
+                        output_fn(preview.error or "Trash preview failed.")
                         continue
                     if not preview.supported:
-                        print(preview.error or "Permanent Trash cleaning is not supported.")
+                        output_fn(preview.error or "Permanent Trash cleaning is not supported.")
                         continue
                     if preview.count == 0:
-                        print("Trash is empty (no matching messages).")
+                        output_fn("Trash is empty (no matching messages).")
                         continue
-                    print(f"Permanent deletion preview: {preview.count} message(s) in Trash (cannot be undone).")
-                    confirm = input("Type DELETE to permanently empty Trash: ").strip()
+                    output_fn(f"Permanent deletion preview: {preview.count} message(s) in Trash (cannot be undone).")
+                    confirm = input_fn("Type DELETE to permanently empty Trash: ").strip()
                     if confirm != "DELETE":
-                        print("Cancelled.")
+                        output_fn("Cancelled.")
                         continue
                     res = runner.clean_trash(spec, confirmed=True)
                     if not res.ok:
-                        print(res.error or f"Trash clean failed: {res.errors}")
+                        output_fn(res.error or f"Trash clean failed: {res.errors}")
                     else:
-                        print(f"Deleted {res.deleted} message(s) from Trash.")
+                        output_fn(f"Deleted {res.deleted} message(s) from Trash.")
                         if res.errors:
-                            print(f"Errors: {len(res.errors)}")
+                            output_fn(f"Errors: {len(res.errors)}")
                     continue
 
                 if kind == "classify":
-                    res = runner.classify(policy.prompt_text(), policy.overrides or None, default_limit, progress=_render_progress)
+                    res = runner.classify(policy.prompt_text(), policy.overrides or None, default_limit, progress=lambda event, info: _render_progress(event, info, output_fn))
                     if res.interrupted:
                         c = res.counts
-                        print(f"classify: total={c.get('total',0)} classified={c.get('classified',0)} cache_hits={c.get('cache_hits',0)} errors={c.get('errors',0)}")
-                        print(f"Interrupted. Resume with: mailer classify --run-id {res.run_id}")
+                        output_fn(f"classify: total={c.get('total',0)} classified={c.get('classified',0)} cache_hits={c.get('cache_hits',0)} errors={c.get('errors',0)}")
+                        output_fn(f"Interrupted. Resume with: mailer classify --run-id {res.run_id}")
                     elif not res.ok:
-                        print(res.error or "Classify failed (no error details).")
+                        output_fn(res.error or "Classify failed (no error details).")
                     else:
                         c = res.counts
-                        print(f"classify: total={c.get('total',0)} classified={c.get('classified',0)} cache_hits={c.get('cache_hits',0)} errors={c.get('errors',0)}")
+                        output_fn(f"classify: total={c.get('total',0)} classified={c.get('classified',0)} cache_hits={c.get('cache_hits',0)} errors={c.get('errors',0)}")
                     continue
                 if kind == "review":
                     res = runner.review(default_limit)
                     if not res.ok:
-                        print(res.error or "Review failed.")
+                        output_fn(res.error or "Review failed.")
                     elif not res.rows:
-                        print("No pending actions.")
+                        output_fn("No pending actions.")
                     else:
                         for row in res.rows:
-                            print(f"{row.message_id}\t{row.category}\t{row.intended_action}\t{row.subject}")
+                            output_fn(f"{row.message_id}\t{row.category}\t{row.intended_action}\t{row.subject}")
                     continue
                 if kind == "report":
                     res = runner.report(default_limit)
                     if not res.ok:
-                        print(res.error or "Report failed.")
+                        output_fn(res.error or "Report failed.")
                     else:
                         for k, v in res.counts.items():
-                            print(f"{k}: {v}")
+                            output_fn(f"{k}: {v}")
                     continue
                 if kind == "apply":
                     preview = runner.preview_apply(default_limit)
                     if not preview.ok:
-                        print(preview.error or "Apply preview failed.")
+                        output_fn(preview.error or "Apply preview failed.")
                         continue
                     if preview.pending == 0:
-                        print("No pending actions to apply.")
+                        output_fn("No pending actions to apply.")
                         continue
-                    print(f"Apply {preview.pending} action(s)? type APPLY to confirm:")
-                    confirm = input().strip()
+                    output_fn(f"Apply {preview.pending} action(s)? type APPLY to confirm:")
+                    confirm = input_fn().strip()
                     if confirm != "APPLY":
-                        print("Apply cancelled.")
+                        output_fn("Apply cancelled.")
                         continue
-                    res = runner.apply(default_limit, confirmed=True, progress=_render_progress)
+                    res = runner.apply(default_limit, confirmed=True, progress=lambda event, info: _render_progress(event, info, output_fn))
                     if res.interrupted:
                         c = res.counts
-                        print(f"apply: applied={c.get('applied',0)} skipped={c.get('skipped',0)} refused={c.get('refused',0)} errors={c.get('errors',0)} run_id={res.run_id}")
-                        print(f"Interrupted. Resume with: mailer apply --run-id {res.run_id} --confirm-apply")
+                        output_fn(f"apply: applied={c.get('applied',0)} skipped={c.get('skipped',0)} refused={c.get('refused',0)} errors={c.get('errors',0)} run_id={res.run_id}")
+                        output_fn(f"Interrupted. Resume with: mailer apply --run-id {res.run_id} --confirm-apply")
                     elif not res.ok:
-                        print(res.error or "Apply failed.")
+                        output_fn(res.error or "Apply failed.")
                     else:
                         c = res.counts
-                        print(f"apply: applied={c.get('applied',0)} skipped={c.get('skipped',0)} refused={c.get('refused',0)} errors={c.get('errors',0)} run_id={res.run_id}")
+                        output_fn(f"apply: applied={c.get('applied',0)} skipped={c.get('skipped',0)} refused={c.get('refused',0)} errors={c.get('errors',0)} run_id={res.run_id}")
                     continue
                 if kind == "undo":
                     if not cmd.arg:
-                        print("Usage: /undo <run_id>")
+                        output_fn("Usage: /undo <run_id>")
                         continue
                     res = runner.undo(cmd.arg)
                     if not res.ok:
-                        print(res.error or "Undo failed.")
+                        output_fn(res.error or "Undo failed.")
                     else:
                         c = res.counts
-                        print(f"undo: undone={c.get('undone',0)} skipped={c.get('skipped',0)} errors={c.get('errors',0)}")
+                        output_fn(f"undo: undone={c.get('undone',0)} skipped={c.get('skipped',0)} errors={c.get('errors',0)}")
                     continue
 
                 if kind == "unknown":
-                    print(f"Unknown command: {cmd.arg} (type /help)")
+                    output_fn(f"Unknown command: {cmd.arg} (type /help)")
                     continue
-                print(f"Unhandled command: {kind}")
+                output_fn(f"Unhandled command: {kind}")
             except KeyboardInterrupt:
-                print()
+                output_fn()
                 return 130
             except Exception as e:
-                print(f"Error: {type(e).__name__}: {e}")
+                output_fn(f"Error: {type(e).__name__}: {e}")
                 continue
     finally:
         try:

@@ -1,14 +1,52 @@
 from __future__ import annotations
 
 import json
-import os
+import urllib.error
 import urllib.request
 from typing import Sequence
 
 from ..core.config import LLMConfig
 from ..core.models import Category, Classification, DecisionSource, NormalizedMessage
+from ..core.secrets import get_llm_api_key
 from .base import Classifier, LLMResponse
 from .parser import parse_classification_response
+
+
+class LLMConnectionError(RuntimeError):
+    pass
+
+
+def list_models(config: LLMConfig, *, api_key: str | None = None) -> list[str]:
+    if api_key is None and config.provider != "ollama_external":
+        api_key = get_llm_api_key(provider=config.provider, env_name=config.api_key_env)
+
+    headers = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(
+        config.base_url.rstrip("/") + "/models",
+        headers=headers,
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=config.timeout_seconds) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace").strip()
+        suffix = f": {detail}" if detail else ""
+        raise LLMConnectionError(f"Model discovery failed with HTTP {e.code}{suffix}") from e
+    except urllib.error.URLError as e:
+        raise LLMConnectionError(f"Could not connect to the LLM endpoint: {e.reason}") from e
+    except json.JSONDecodeError as e:
+        raise LLMConnectionError("LLM model discovery returned invalid JSON.") from e
+    models = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        raise LLMConnectionError("LLM endpoint did not return a standard /models response.")
+    ids = [item.get("id") for item in models if isinstance(item, dict) and isinstance(item.get("id"), str)]
+    ids = [model_id for model_id in ids if model_id]
+    if not ids:
+        raise LLMConnectionError("LLM endpoint returned no selectable models.")
+    return ids
 
 
 def _build_prompt(messages: Sequence[NormalizedMessage], policy_text: str = "") -> list[dict[str, str]]:
@@ -53,7 +91,9 @@ class OpenAICompatibleClassifier(Classifier):
         }
         body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
-        api_key = os.environ.get(self.config.api_key_env)
+        api_key = None
+        if self.config.provider not in {"ollama_external", "ollama_managed"}:
+            api_key = get_llm_api_key(provider=self.config.provider, env_name=self.config.api_key_env)
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")

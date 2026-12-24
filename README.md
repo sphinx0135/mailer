@@ -10,7 +10,7 @@ Mailer is a command-line tool for triaging a large inbox. It classifies your mes
 - **Review first:** classifying never touches your mailbox. You read the plan, then apply it.
 - **Safe apply and undo:** applying needs an explicit confirmation, every action is recorded locally, and a run can be undone.
 - **Protected mail:** starred or important messages, and anything categorized Personal, Needs-Action or Unknown, are never archived, moved or trashed. This is enforced when the plan is built and again at the provider.
-- **Chat mode:** `mailer chat` is a plain terminal REPL where plain text sets your triage policy and slash commands give exact control, including bulk clean-up with filters. The AI only classifies. It never writes replies or sends mail.
+- **Chat mode:** `mailer` opens a full-screen terminal workspace when run interactively. Plain text sets your triage policy; slash commands include `/connect` for an LLM and `/login` for Gmail. The AI only classifies. It never writes replies or sends mail.
 - **Providers:**
   - **IMAP:** supported (classify, review, apply, undo).
   - **Gmail:** implemented (labels, batching, Trash), live testing pending.
@@ -57,6 +57,12 @@ cd mailer
 python -m pip install -e .
 python -m mailer --help
 ```
+
+`requirements.txt` is also available for a full development install, including the terminal UI and optional Gmail/Graph packages:
+
+```bash
+python -m pip install -r requirements.txt
+```
  
 Optional provider extras:
  
@@ -77,8 +83,8 @@ PowerShell users can run the same commands. If imports fail when running tests w
 ## Quick start
  
 ```bash
-mailer init                 # setup wizard
-mailer doctor               # check config, provider and AI connectivity
+mailer                      # interactive REPL; then run /login and /connect
+mailer doctor               # run configuration and runtime diagnostics
 mailer classify --limit 50  # dry run on a small batch, changes nothing
 mailer review               # see what would happen
 mailer report               # summary by category
@@ -92,6 +98,16 @@ Start with a small `--limit`, read the review, and only then apply.
  
 ### Classifier options
  
+Use `/connect` (or `mailer connect`) to choose OpenAI-compatible or Ollama, enter the provider URL, and select a discovered model. For hosted providers, enter the API key when asked; it is masked and stored in the OS keyring. Environment variables take precedence. Use `/login` (or `mailer login`) separately to name the Gmail account and provide your downloaded Google OAuth credentials JSON. Each flow explains its current input in the UI and preserves the other provider's settings. `mailer init` remains available to write a default config without connecting.
+
+After connecting, the configured model is used by default:
+
+```powershell
+mailer classify --limit 5
+```
+
+You can still override the backend for an individual run:
+
 ```bash
 mailer classify --llm mock                          # no AI, for testing
 mailer classify --llm openai_compatible             # any OpenAI-compatible endpoint
@@ -115,14 +131,14 @@ Global flags: `--json`, `--plain`, `--no-color`, `--quiet`, `--verbose`.
  
 ## Chat mode
  
-```bash
-mailer chat
-```
+Run `mailer` in a terminal, or use `mailer chat` to open the workspace explicitly. It has a scrollable conversation, a persistent composer, and a live instruction above the composer that explains exactly what the current step needs. The layout reflows for narrow or short terminals. API keys stay masked while typing. The footer shows the configured mail/model and reminds you that mailbox changes wait for `/apply`. With `--plain` or `--no-color`, Mailer uses the line-based prompt.
  
 Plain text becomes a triage instruction for the next `/classify`. Slash commands do exact things:
  
 | Command | What it does |
 |---|---|
+| `/connect` | Configure the LLM endpoint, credentials and model |
+| `/login` | Connect a Gmail account using Google OAuth |
 | `/classify` | Fetch and classify pending messages with the current policy |
 | `/review` | List pending actions (changes nothing) |
 | `/report` | Show a classification summary |
@@ -155,7 +171,7 @@ Each override first shows how many messages matched, how many are protected, how
 1. In the [Google Cloud Console](https://console.cloud.google.com), create or pick a project and enable the **Gmail API**.
 2. Configure the OAuth consent screen (Google Auth platform). For personal use choose **External** and add yourself as a test user.
 3. Create an OAuth client of type **Desktop app** and download the JSON as `credentials.json`.
-4. Point Mailer at that file (run `mailer init`, then check with `mailer doctor`). On first use a browser window asks you to approve access.
+4. Run `mailer`, enter `/login`, and point it at the downloaded credentials JSON. The wizard opens a browser for consent and validates Gmail inbox access. The OAuth token is saved to Mailer's local state directory. Configure your LLM separately with `/connect`.
  
 Mailer requests the full `https://mail.google.com/` scope so it can permanently empty Trash. Google treats this as a restricted scope. While your OAuth app is in "testing" mode, authorization may expire after a short period (commonly 7 days) and you will need to approve again.
  
@@ -175,7 +191,7 @@ Mailer requests the full `https://mail.google.com/` scope so it can permanently 
  
 - Config: `%APPDATA%\mailer\config.json` (Windows), `~/.config/mailer/config.json` (Linux, macOS)
 - State database: `%LOCALAPPDATA%\mailer\state.sqlite3` (Windows), `~/.local/state/mailer/state.sqlite3` (Linux, macOS)
-- Secrets: environment variables or the OS keyring, never the repo
+- Secrets: environment variables or the OS keyring, never the repo. The `/connect` flow stores entered LLM API keys in the OS keyring.
  
 `mailer config show` prints the paths in use.
  

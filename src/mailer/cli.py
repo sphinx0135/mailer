@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from . import __version__
-from .core.config import AppConfig, ConfigError, config_to_dict, default_config_path, load_config, save_config
+from .core.config import AppConfig, ConfigError, config_to_dict, default_config_path, default_state_dir, load_config, save_config
 from .core.audit import audit_event
 from .core.doctor import run_doctor
 from .core.engine import TAGGING_MODE, apply_chat_overrides, apply_planned_actions, classify_messages, plan_apply, preview_chat_overrides, undo_run
@@ -19,10 +21,10 @@ from .core.chat import (
 )
 from .core.models import IntendedAction, Category, NormalizedMessage
 from .llm.mock import MockClassifier
-from .llm.openai_compatible import OpenAICompatibleClassifier
+from .llm.openai_compatible import OpenAICompatibleClassifier, list_models
 from .runtime.ollama import OllamaConfig, OllamaRuntime, cleanup_stale_lockfiles
 from .providers.imap import IMAPConfig, IMAPProvider
-from .core.secrets import get_secret
+from .core.secrets import get_llm_api_key, get_secret, store_llm_api_key
 from .storage.db import connect, default_db_path, delete_sender_rule, get_message, init_db, list_messages_for_run_view, list_sender_rules, upsert_sender_rule
 
 
@@ -48,12 +50,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
     p_init = sub.add_parser("init", help="Run setup wizard.", parents=[common])
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config with defaults in non-interactive mode.")
+    sub.add_parser("connect", help="Configure an LLM provider and model.", parents=[common])
+    sub.add_parser("login", help="Connect a Gmail account with OAuth.", parents=[common])
     sub.add_parser("doctor", help="Run diagnostics.", parents=[common])
 
     p_classify = sub.add_parser("classify", help="Classify messages (dry-run by default).", parents=[common])
     p_classify.add_argument("--limit", type=int, default=None, help="Max messages to process.")
     p_classify.add_argument("--input-json", help="Classify from a JSON fixture file (no mail provider calls).")
-    p_classify.add_argument("--llm", choices=["mock", "openai_compatible", "ollama_external"], default="mock", help="Classifier backend.")
+    p_classify.add_argument("--llm", choices=["mock", "openai_compatible", "ollama_external"], default=None, help="Classifier backend (defaults to the configured provider, or mock if none is configured).")
     p_classify.add_argument("--use-local-model", action="store_true", help="Start a session-scoped managed Ollama instance (stops on exit).")
     p_classify.add_argument("--llm-model", help="Model name (overrides config.llm.model for this command).")
     p_classify.add_argument("--ollama-path", help="Path to ollama binary for managed mode.")
@@ -98,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("version", help="Show version.", parents=[common])
     p_chat = sub.add_parser("chat", help="Interactive triage chat/agent REPL.", parents=[common])
     p_chat.add_argument("--limit", type=int, default=None, help="Max messages per /classify.")
-    p_chat.add_argument("--llm", choices=["mock", "openai_compatible", "ollama_external"], default="mock", help="Classifier backend for /classify.")
+    p_chat.add_argument("--llm", choices=["mock", "openai_compatible", "ollama_external"], default=None, help="Classifier backend for /classify (defaults to the configured provider, or mock if none is configured).")
     p_trash = sub.add_parser("trash", help="Manage provider Trash.", parents=[common])
     trash_sub = p_trash.add_subparsers(dest="trash_command")
     p_trash_clean = trash_sub.add_parser("clean", help="Permanently delete messages already in Trash.", parents=[common])
@@ -193,6 +197,136 @@ def _make_provider(cfg: AppConfig):
             )
         )
     raise ConfigError(f"Provider not implemented: {cfg.provider.type}")
+
+
+def _test_gmail_connection(provider_config) -> None:
+    from .providers.gmail import GmailConfig, verify_gmail_connection
+
+    verify_gmail_connection(
+        GmailConfig(
+            account_id=provider_config.account_id,
+            credentials_file=provider_config.gmail_credentials_file,
+            token_file=provider_config.gmail_token_file,
+            user_id=provider_config.gmail_user_id or "me",
+        )
+    )
+
+
+def _connect(
+    config_path: Path,
+    *,
+    json_output: bool = False,
+    input_fn=None,
+    output_fn=None,
+    password_fn=None,
+) -> int:
+    if json_output:
+        raise ConfigError("connect is interactive and does not support --json.")
+    if not sys.stdin.isatty():
+        raise ConfigError("connect requires an interactive terminal.")
+
+    input_fn = input_fn or input
+    output_fn = output_fn or print
+    password_fn = password_fn or getpass.getpass
+    cfg = load_config(config_path) if config_path.exists() else AppConfig()
+    output_fn("Connect an AI model.")
+    output_fn("Choose OpenAI-compatible for a hosted API, or Ollama for an Ollama server.")
+
+    current_llm_provider = cfg.llm.provider
+    current_base_url = cfg.llm.base_url
+    supported = {"openai_compatible", "ollama_external"}
+    default_llm = cfg.llm.provider if cfg.llm.provider in supported else "openai_compatible"
+    llm_provider = input_fn(
+        f"Provider: enter openai_compatible or ollama_external [{default_llm}]: "
+    ).strip() or default_llm
+    if llm_provider not in supported:
+        raise ConfigError(f"Unsupported LLM provider: {llm_provider}")
+    cfg.llm.provider = llm_provider
+
+    default_base_url = (
+        current_base_url
+        if current_llm_provider == llm_provider and cfg.llm.model
+        else ("http://localhost:11434/v1" if llm_provider == "ollama_external" else "")
+    )
+    base_url = input_fn(
+        f"Base URL: enter the provider URL ending in /v1 [{default_base_url}]: "
+    ).strip() or default_base_url
+    if not base_url:
+        raise ConfigError("An LLM base URL is required.")
+    cfg.llm.base_url = base_url
+
+    api_key = None
+    api_key_was_entered = False
+    if llm_provider == "openai_compatible":
+        api_key = os.environ.get(cfg.llm.api_key_env)
+        if api_key:
+            output_fn(f"Using API key from environment variable {cfg.llm.api_key_env}.")
+        else:
+            entered_key = password_fn(
+                "API key (stored in OS keyring; leave blank to reuse a saved key or if not required): "
+            ).strip()
+            api_key_was_entered = bool(entered_key)
+            api_key = entered_key or get_llm_api_key(provider=llm_provider, env_name=cfg.llm.api_key_env)
+
+    output_fn("Checking the provider and loading available models...")
+    models = list_models(cfg.llm, api_key=api_key)
+    output_fn("Choose a model by entering its number:")
+    for index, model_id in enumerate(models, start=1):
+        output_fn(f"{index}. {model_id}")
+    selection = input_fn("Model number: ").strip()
+    if not selection.isdigit() or not 1 <= int(selection) <= len(models):
+        raise ConfigError("Choose a model using one of the listed numbers.")
+    cfg.llm.model = models[int(selection) - 1]
+
+    if api_key_was_entered and api_key:
+        store_llm_api_key(provider=llm_provider, secret=api_key)
+    save_config(config_path, cfg)
+    audit_event("connect.config_written", ok=True, details={"llm_provider": llm_provider})
+    output_fn(f"Connected to {llm_provider}; model: {cfg.llm.model}")
+    output_fn("Run 'mailer classify --limit 5' to preview classification.")
+    return 0
+
+
+def _login(config_path: Path, *, json_output: bool = False, input_fn=None, output_fn=None) -> int:
+    if json_output:
+        raise ConfigError("login is interactive and does not support --json.")
+    if not sys.stdin.isatty():
+        raise ConfigError("login requires an interactive terminal.")
+
+    input_fn = input_fn or input
+    output_fn = output_fn or print
+    cfg = load_config(config_path) if config_path.exists() else AppConfig()
+    output_fn("Connect Gmail with Google OAuth. You'll need your OAuth Desktop app's credentials JSON.")
+
+    is_gmail = cfg.provider.type == "gmail"
+    default_account = cfg.provider.account_id if is_gmail else "default"
+    cfg.provider.account_id = input_fn(
+        f"Gmail account name (for example, personal) [{default_account}]: "
+    ).strip() or default_account
+    default_credentials = cfg.provider.gmail_credentials_file if is_gmail else ""
+    credentials_file = input_fn(
+        f"Path to your downloaded OAuth credentials JSON [{default_credentials}]: "
+    ).strip() or default_credentials
+    credentials_path = Path(credentials_file).expanduser() if credentials_file else None
+    if credentials_path is None or not credentials_path.is_file():
+        raise ConfigError("A readable Gmail OAuth credentials JSON file is required.")
+    cfg.provider.gmail_credentials_file = str(credentials_path.resolve())
+    default_token = cfg.provider.gmail_token_file if is_gmail else str(default_state_dir() / "gmail-token.json")
+    token_file = input_fn(
+        f"Where to store the Gmail OAuth token [{default_token}]: "
+    ).strip() or default_token
+    cfg.provider.gmail_token_file = str(Path(token_file).expanduser().resolve())
+    cfg.provider.gmail_user_id = "me"
+    cfg.provider.auth_method = "oauth"
+    cfg.provider.type = "gmail"
+
+    output_fn("Checking Gmail OAuth and inbox access...")
+    _test_gmail_connection(cfg.provider)
+    save_config(config_path, cfg)
+    audit_event("login.config_written", ok=True, details={"provider": "gmail", "account_id": cfg.provider.account_id})
+    output_fn(f"Gmail connected: {cfg.provider.account_id}")
+    return 0
+
 
 def _make_classifier(cfg: AppConfig, name: str, *, policy_text: str = ""):
     if name == "mock":
@@ -325,7 +459,7 @@ def _apply_clean_trash_with_provider(provider, spec: CleanTrashSpec) -> CleanTra
 
 
 class CliChatRunner:
-    def __init__(self, *, config_path: Path, db_path: Path, json_output: bool = False, plain: bool = True, quiet: bool = False, verbose: bool = False, no_color: bool = True, llm: str = "mock"):
+    def __init__(self, *, config_path: Path, db_path: Path, json_output: bool = False, plain: bool = True, quiet: bool = False, verbose: bool = False, no_color: bool = True, llm: str | None = None):
         self.config_path = config_path
         self.db_path = db_path
         self.json_output = json_output
@@ -369,7 +503,10 @@ class CliChatRunner:
         finally:
             conn.close()
         # managed model runtime is not auto-started in chat; adapter owns state if started externally later.
-        classifier = _make_classifier(cfg, self.llm, policy_text=policy_text)
+        llm_name = self.llm or (
+            cfg.llm.provider if cfg.llm.model and cfg.llm.provider in {"openai_compatible", "ollama_external"} else "mock"
+        )
+        classifier = _make_classifier(cfg, llm_name, policy_text=policy_text)
         conn = self._conn()
         try:
             result = _run_classify_path(
@@ -647,6 +784,30 @@ def _parse_clean_trash_args(text: str) -> argparse.Namespace:
     return ns
 
 
+def _chat_status(config_path: Path) -> str:
+    if not config_path.exists():
+        return "Mail not configured | Model not configured"
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        return f"Configuration error: {exc}"
+
+    provider = cfg.provider
+    mail_configured = (
+        provider.type == "gmail" and bool(provider.gmail_credentials_file)
+    ) or (
+        provider.type == "imap" and bool(provider.host and provider.username)
+    ) or (
+        provider.type == "graph" and bool(provider.graph_client_id)
+    )
+    mail_status = f"Mail: {provider.type} ({provider.account_id})" if mail_configured else "Mail not configured"
+    if cfg.llm.provider in {"openai_compatible", "ollama_external"} and cfg.llm.model:
+        model_status = f"Model: {cfg.llm.model}"
+    else:
+        model_status = "Model not configured"
+    return f"{mail_status} | {model_status}"
+
+
 def _run_chat(args: argparse.Namespace, config_path: Path) -> int:
     from .chat_repl import run_chat_repl
     runner = CliChatRunner(
@@ -657,9 +818,26 @@ def _run_chat(args: argparse.Namespace, config_path: Path) -> int:
         quiet=bool(getattr(args, "quiet", False)),
         verbose=bool(getattr(args, "verbose", False)),
         no_color=bool(getattr(args, "no_color", True)),
-        llm=str(getattr(args, "llm", "mock")),
+        llm=getattr(args, "llm", None),
     )
-    return run_chat_repl(runner, default_limit=getattr(args, "limit", None))
+    return run_chat_repl(
+        runner,
+        default_limit=getattr(args, "limit", None),
+        on_connect=lambda **io: _connect(config_path, **io),
+        on_login=lambda input_fn, output_fn, _password_fn: _login(
+            config_path,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        ),
+        use_tui=(
+            sys.stdin.isatty()
+            and sys.stdout.isatty()
+            and not getattr(args, "plain", False)
+            and not getattr(args, "no_color", False)
+        ),
+        status_text=_chat_status(config_path),
+        status_provider=lambda: _chat_status(config_path),
+    )
 
 def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides: Optional[dict] = None) -> int:
     parser = build_parser()
@@ -681,11 +859,20 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
             setattr(args, _k, False)
 
     if not args.command:
-        parser.print_help()
-        return 0
+        if sys.stdin.isatty() and not args.json:
+            args.command = "chat"
+        else:
+            parser.print_help()
+            return 0
 
     config_path = default_config_path()
     try:
+        if args.command == "connect":
+            return _connect(config_path, json_output=args.json)
+
+        if args.command == "login":
+            return _login(config_path, json_output=args.json)
+
         if args.command == "init":
             if config_path.exists():
                 cfg = load_config(config_path)
@@ -777,6 +964,9 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
         if args.command == "classify":
             import uuid as _uuid
             cfg = _load_or_init_config(config_path)
+            llm_name = args.llm or (
+                cfg.llm.provider if cfg.llm.model and cfg.llm.provider in {"openai_compatible", "ollama_external"} else "mock"
+            )
             run_id = getattr(args, "run_id", None) or str(_uuid.uuid4())
             if args.input_json:
                 messages = _load_fixture_messages(Path(args.input_json), provider=cfg.provider.type, account_id=cfg.provider.account_id)
@@ -823,14 +1013,14 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
             with runtime_ctx as runtime_status:
                 if runtime_status is not None:
                     cfg.llm.base_url = (runtime_status.endpoint or cfg.llm.base_url).rstrip("/") + "/v1"
-                    if args.llm in {"mock"}:
+                    if llm_name == "mock":
                         # allow explicit managed-mode smoke usage with mock classifier
                         pass
-                    elif args.llm in {"openai_compatible", "ollama_external"}:
+                    elif llm_name in {"openai_compatible", "ollama_external"}:
                         cfg.llm.provider = "ollama_managed" if runtime_status.managed else "ollama_external"
                     runtime_note = runtime_status.detail
 
-                classifier = _make_classifier(cfg, args.llm, policy_text=policy_text)
+                classifier = _make_classifier(cfg, llm_name, policy_text=policy_text)
                 def _progress(event, info):
                     if args.json or args.quiet or args.plain or (not sys.stdout.isatty()):
                         return
@@ -845,7 +1035,7 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                 try:
                     result = _run_classify_path(
                         conn=conn, cfg=cfg, messages=messages, classifier=classifier,
-                        run_id=run_id, llm_label=args.llm, skipped_existing=skipped_existing,
+                        run_id=run_id, llm_label=llm_name, skipped_existing=skipped_existing,
                         fetched=original_total, progress=_progress, overrides=overrides,
                     )
                 finally:

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import ast
+from argparse import Namespace
 from pathlib import Path
 
 from mailer.chat_repl import run_chat_repl
+from mailer import chat_repl, cli, terminal_ui
 from mailer.cli import CliChatRunner
 from mailer.core.chat import (
     ApplyPreview, ApplyResult, ChatRunner, ClassifyResult, CleanTrashPreview, CleanTrashResult,
     CleanTrashSpec, OverrideApplyResult, OverrideFilters, OverridePreviewResult, ReportResult,
     ReviewResult, ReviewRow, UndoResult, parse_clean_trash_spec,
+    parse_chat_input,
 )
 from mailer.core.models import Category, IntendedAction
 from tests.fakes.fake_chat_runner import FakeRunner
@@ -27,6 +30,107 @@ def test_chat_runner_protocol_and_adapter_implement_all_methods():
 def test_parse_clean_trash_spec():
     spec = parse_clean_trash_spec('older-than 30 from x@example.com limit 5')
     assert spec == CleanTrashSpec(older_than_days=30, sender='x@example.com', limit=5)
+
+
+def test_parse_login_and_connect_commands():
+    assert parse_chat_input("/connect").kind == "connect"
+    assert parse_chat_input("/login").kind == "login"
+
+
+def test_repl_dispatches_login_and_connect_callbacks(monkeypatch):
+    r = FakeRunner()
+    calls = []
+    inputs = iter(["/connect", "/login", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(inputs))
+
+    rc = run_chat_repl(
+        r,
+        on_connect=lambda **_io: calls.append("connect") or 0,
+        on_login=lambda **_io: calls.append("login") or 0,
+    )
+
+    assert rc == 0
+    assert calls == ["connect", "login"]
+    assert r.closed == 1
+
+
+def test_cli_enables_full_screen_ui_for_interactive_terminals(monkeypatch, tmp_path):
+    class InteractiveTerminal:
+        def isatty(self):
+            return True
+
+    calls = []
+    monkeypatch.setattr(cli.sys, "stdin", InteractiveTerminal())
+    monkeypatch.setattr(cli.sys, "stdout", InteractiveTerminal())
+    monkeypatch.setattr(cli, "default_db_path", lambda: tmp_path / "state.sqlite3")
+    monkeypatch.setattr(cli, "CliChatRunner", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        chat_repl,
+        "run_chat_repl",
+        lambda _runner, **kwargs: calls.append(kwargs) or 0,
+    )
+    args = Namespace(
+        json=False,
+        plain=False,
+        quiet=False,
+        verbose=False,
+        no_color=False,
+        llm=None,
+        limit=None,
+    )
+
+    assert cli._run_chat(args, tmp_path / "config.json") == 0
+    assert calls[0]["use_tui"] is True
+
+
+def test_cli_preserves_plain_output_in_interactive_terminals(monkeypatch, tmp_path):
+    class InteractiveTerminal:
+        def isatty(self):
+            return True
+
+    calls = []
+    monkeypatch.setattr(cli.sys, "stdin", InteractiveTerminal())
+    monkeypatch.setattr(cli.sys, "stdout", InteractiveTerminal())
+    monkeypatch.setattr(cli, "default_db_path", lambda: tmp_path / "state.sqlite3")
+    monkeypatch.setattr(cli, "CliChatRunner", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        chat_repl,
+        "run_chat_repl",
+        lambda _runner, **kwargs: calls.append(kwargs) or 0,
+    )
+    args = Namespace(
+        json=False,
+        plain=True,
+        quiet=False,
+        verbose=False,
+        no_color=False,
+        llm=None,
+        limit=None,
+    )
+
+    assert cli._run_chat(args, tmp_path / "config.json") == 0
+    assert calls[0]["use_tui"] is False
+
+
+def test_full_screen_mode_uses_existing_command_dispatch(monkeypatch):
+    runner = FakeRunner()
+    received_output = []
+
+    def run_session(session, **_kwargs):
+        inputs = iter(["/review", "/exit"])
+        return session(
+            lambda _prompt="": next(inputs),
+            lambda *values, **_kwargs: received_output.append(" ".join(map(str, values))),
+            lambda _prompt="": "",
+            lambda: None,
+        )
+
+    monkeypatch.setattr(terminal_ui, "run_terminal_chat", run_session)
+
+    assert run_chat_repl(runner, use_tui=True) == 0
+    assert any(call[0] == "review" for call in runner.calls)
+    assert any("m1" in line for line in received_output)
+    assert runner.closed == 1
 
 
 def test_repl_uses_runner_and_closes_on_exit(monkeypatch, capsys):
