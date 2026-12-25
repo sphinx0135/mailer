@@ -131,7 +131,7 @@ Global flags: `--json`, `--plain`, `--no-color`, `--quiet`, `--verbose`.
  
 ## Chat mode
  
-Run `mailer` in a terminal, or use `mailer chat` to open the workspace explicitly. It has a scrollable conversation, a persistent composer, and a live instruction above the composer that explains exactly what the current step needs. The layout reflows for narrow or short terminals. API keys stay masked while typing. The footer shows the configured mail/model and reminds you that mailbox changes wait for `/apply`. With `--plain` or `--no-color`, Mailer uses the line-based prompt.
+Run `mailer` in a terminal, or use `mailer chat` to open the workspace explicitly. It has a scrollable conversation, a persistent composer, and a live instruction above the composer that explains exactly what the current step needs. Input fields include examples where useful; API keys stay masked while typing. The layout reflows for narrow or short terminals. The footer shows the configured mail/model and reminds you that mailbox changes wait for `/apply`. With `--plain` or `--no-color`, Mailer uses the line-based prompt.
  
 Plain text becomes a triage instruction for the next `/classify`. Slash commands do exact things:
  
@@ -139,6 +139,7 @@ Plain text becomes a triage instruction for the next `/classify`. Slash commands
 |---|---|
 | `/connect` | Configure the LLM endpoint, credentials and model |
 | `/login` | Connect a Gmail account using Google OAuth |
+| `/color [name]` | Change the workspace colors; try `navy blue`, `black`, `royal blue`, `teal`, `forest green`, `purple` or `amber` |
 | `/classify` | Fetch and classify pending messages with the current policy |
 | `/review` | List pending actions (changes nothing) |
 | `/report` | Show a classification summary |
@@ -153,6 +154,8 @@ Plain text becomes a triage instruction for the next `/classify`. Slash commands
 | `/help`, `/exit` | Help and quit |
  
 Filters: `from:<text>`, `subject:<text>`, `newer-than:<days>`, `older-than:<days>`, `limit:<n>`. Quote values with spaces, for example `from:"daily deals"`.
+
+`/color` with no name lists available palettes and the current selection. Color changes apply immediately for the current session.
  
 Example:
  

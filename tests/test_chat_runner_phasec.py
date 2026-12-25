@@ -35,6 +35,8 @@ def test_parse_clean_trash_spec():
 def test_parse_login_and_connect_commands():
     assert parse_chat_input("/connect").kind == "connect"
     assert parse_chat_input("/login").kind == "login"
+    assert parse_chat_input("/color navy blue").kind == "color"
+    assert parse_chat_input("/color navy blue").arg == "navy blue"
 
 
 def test_repl_dispatches_login_and_connect_callbacks(monkeypatch):
@@ -51,6 +53,17 @@ def test_repl_dispatches_login_and_connect_callbacks(monkeypatch):
 
     assert rc == 0
     assert calls == ["connect", "login"]
+    assert r.closed == 1
+
+
+def test_repl_dispatches_color_command(monkeypatch):
+    r = FakeRunner()
+    colors = []
+    inputs = iter(["/color navy blue", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(inputs))
+
+    assert run_chat_repl(r, on_color=lambda name: colors.append(name) or "Color changed.") == 0
+    assert colors == ["navy blue"]
     assert r.closed == 1
 
 
@@ -123,6 +136,7 @@ def test_full_screen_mode_uses_existing_command_dispatch(monkeypatch):
             lambda *values, **_kwargs: received_output.append(" ".join(map(str, values))),
             lambda _prompt="": "",
             lambda: None,
+            lambda _name: "Color changed.",
         )
 
     monkeypatch.setattr(terminal_ui, "run_terminal_chat", run_session)

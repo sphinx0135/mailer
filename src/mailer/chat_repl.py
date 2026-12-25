@@ -18,6 +18,7 @@ _CHAT_HELP = """\
 Commands:
   /connect                     Configure the LLM provider and model
   /login                       Connect a Gmail account with OAuth
+  /color [name]                Change the UI colors (try navy blue, black, teal)
   <plain text>                 Add a triage instruction/policy for /classify (no reply writing)
   /classify                    Fetch and classify pending messages with current policy
   /review                      List pending actions (dry-run)
@@ -55,6 +56,7 @@ def run_chat_repl(
     default_limit: Optional[int] = None,
     on_connect: Optional[Callable[..., int]] = None,
     on_login: Optional[Callable[..., int]] = None,
+    on_color: Optional[Callable[[str], str]] = None,
     use_tui: bool = False,
     status_text: str = "Mail not configured | Model not configured",
     status_provider: Optional[Callable[[], str]] = None,
@@ -62,12 +64,13 @@ def run_chat_repl(
     if use_tui:
         from .terminal_ui import run_terminal_chat
 
-        def session(input_fn, output_fn, password_fn, refresh_status):
+        def session(input_fn, output_fn, password_fn, refresh_status, set_color):
             return _run_chat_session(
                 runner,
                 default_limit=default_limit,
                 on_connect=on_connect,
                 on_login=on_login,
+                on_color=on_color or set_color,
                 input_fn=input_fn,
                 output_fn=output_fn,
                 password_fn=password_fn,
@@ -85,6 +88,7 @@ def run_chat_repl(
         default_limit=default_limit,
         on_connect=on_connect,
         on_login=on_login,
+        on_color=on_color,
         input_fn=input,
         output_fn=print,
         password_fn=getpass.getpass,
@@ -99,6 +103,7 @@ def _run_chat_session(
     default_limit: Optional[int],
     on_connect: Optional[Callable[..., int]],
     on_login: Optional[Callable[..., int]],
+    on_color: Optional[Callable[[str], str]],
     input_fn: Callable[..., str],
     output_fn: Callable[..., None],
     password_fn: Callable[[str], str],
@@ -143,6 +148,12 @@ def _run_chat_session(
                             password_fn=password_fn,
                         ) == 0:
                             refresh_status()
+                    continue
+                if kind == "color":
+                    if on_color is None:
+                        output_fn("/color is available in the full-screen interface.")
+                    else:
+                        output_fn(on_color(cmd.arg))
                     continue
                 if kind == "instruction":
                     policy.add_instruction(cmd.arg)

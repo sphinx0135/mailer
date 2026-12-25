@@ -20,6 +20,8 @@ def test_chat_parser_and_policy():
     assert parse_chat_input("/exit").kind == "exit"
     assert parse_chat_input("/quit").kind == "exit"
     assert parse_chat_input("/help").kind == "help"
+    assert parse_chat_input("/color navy blue").kind == "color"
+    assert parse_chat_input("/color navy blue").arg == "navy blue"
     assert parse_chat_input("treat ads as junk").kind == "instruction"
     assert parse_chat_input("/classify").kind == "classify"
 

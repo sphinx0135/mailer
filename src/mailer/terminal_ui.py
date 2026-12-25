@@ -14,9 +14,75 @@ InputFn = Callable[[str], str]
 OutputFn = Callable[..., None]
 PasswordFn = Callable[[str], str]
 StatusRefreshFn = Callable[[], None]
-ChatSession = Callable[[InputFn, OutputFn, PasswordFn, StatusRefreshFn], int]
+ColorChangeFn = Callable[[str], str]
+ChatSession = Callable[[InputFn, OutputFn, PasswordFn, StatusRefreshFn, ColorChangeFn], int]
 
 _CANCEL_INPUT = object()
+_PALETTES = {
+    "navy blue": {
+        "base": "#071A2F",
+        "surface": "#102B4C",
+        "text": "#D9E5F2",
+        "muted": "#8EA6C2",
+        "accent": "#5EA8FF",
+        "confirm": "#E9B565",
+        "border": "#294866",
+    },
+    "black": {
+        "base": "#101114",
+        "surface": "#202329",
+        "text": "#E6E7EA",
+        "muted": "#A1A5AE",
+        "accent": "#FFFFFF",
+        "confirm": "#E9B565",
+        "border": "#41454D",
+    },
+    "royal blue": {
+        "base": "#081B3A",
+        "surface": "#12366A",
+        "text": "#E0E9FA",
+        "muted": "#9FB5D8",
+        "accent": "#72A7FF",
+        "confirm": "#F1C36D",
+        "border": "#31558B",
+    },
+    "teal": {
+        "base": "#082A2D",
+        "surface": "#104448",
+        "text": "#D5ECE9",
+        "muted": "#91BDB8",
+        "accent": "#55D6C2",
+        "confirm": "#F0C36A",
+        "border": "#286568",
+    },
+    "forest green": {
+        "base": "#10251D",
+        "surface": "#1C3B2F",
+        "text": "#DDEBE2",
+        "muted": "#A1B8A8",
+        "accent": "#75D69A",
+        "confirm": "#EBC16B",
+        "border": "#365B48",
+    },
+    "purple": {
+        "base": "#20162E",
+        "surface": "#352448",
+        "text": "#E9E0F3",
+        "muted": "#B8A8CC",
+        "accent": "#C59BFF",
+        "confirm": "#F0C16C",
+        "border": "#584270",
+    },
+    "amber": {
+        "base": "#211B13",
+        "surface": "#3A2E1E",
+        "text": "#F1E8D8",
+        "muted": "#C6B392",
+        "accent": "#F1B84B",
+        "confirm": "#80D0B0",
+        "border": "#665033",
+    },
+}
 
 
 class _InputRequest:
@@ -29,27 +95,27 @@ class _InputRequest:
 class MailerTuiApp(App[int]):
     CSS = """
     Screen {
-        background: #071A2F;
-        color: #D9E5F2;
+        background: $base;
+        color: $text;
     }
 
     #topbar {
         height: 3;
         padding: 0 2;
-        background: #102B4C;
-        border-bottom: solid #5EA8FF;
+        background: $surface;
+        border-bottom: solid $accent;
     }
 
     #brand {
         width: 18;
-        color: #5EA8FF;
+        color: $accent;
         text-style: bold;
         content-align: left middle;
     }
 
     #workspace {
         width: 1fr;
-        color: #8EA6C2;
+        color: $muted;
         content-align: left middle;
     }
 
@@ -57,8 +123,8 @@ class MailerTuiApp(App[int]):
         height: 1fr;
         padding: 1 2;
         border: none;
-        background: #071A2F;
-        scrollbar-color: #5EA8FF #102B4C;
+        background: $base;
+        scrollbar-color: $accent $surface;
     }
 
     #prompt-guide {
@@ -67,21 +133,21 @@ class MailerTuiApp(App[int]):
         max-height: 3;
         padding: 0 2;
         overflow-y: auto;
-        color: #D9E5F2;
-        background: #102B4C;
+        color: $text;
+        background: $surface;
     }
 
     #composer-row {
         height: 5;
         padding: 0 1;
-        background: #102B4C;
-        border-top: solid #5EA8FF;
+        background: $surface;
+        border-top: solid $accent;
     }
 
     #prompt-label {
         width: 18;
         padding: 1 1 0 1;
-        color: #5EA8FF;
+        color: $accent;
         content-align: left middle;
     }
 
@@ -90,12 +156,12 @@ class MailerTuiApp(App[int]):
         height: 3;
         padding: 0 1;
         border: none;
-        background: #102B4C;
-        color: #D9E5F2;
+        background: $surface;
+        color: $text;
     }
 
     #composer:focus {
-        border-bottom: tall #5EA8FF;
+        border-bottom: tall $accent;
     }
 
     #command-hints {
@@ -103,26 +169,26 @@ class MailerTuiApp(App[int]):
         min-height: 1;
         max-height: 2;
         padding: 0 2;
-        color: #8EA6C2;
-        background: #102B4C;
+        color: $muted;
+        background: $surface;
     }
 
     #status-row {
         height: 2;
         padding: 0 2;
-        background: #102B4C;
-        border-top: solid #294866;
+        background: $surface;
+        border-top: solid $border;
     }
 
     #status {
         width: 1fr;
-        color: #8EA6C2;
+        color: $muted;
         content-align: left middle;
     }
 
     #safety {
         width: auto;
-        color: #E9B565;
+        color: $confirm;
         content-align: right middle;
     }
 
@@ -217,6 +283,7 @@ class MailerTuiApp(App[int]):
         status_text: str = "Mail not configured | Model not configured",
         status_provider: Optional[Callable[[], str]] = None,
     ):
+        self.color_name = "navy blue"
         super().__init__()
         self.session = session
         self.status_text = status_text
@@ -225,6 +292,25 @@ class MailerTuiApp(App[int]):
         self._active_request: Optional[_InputRequest] = None
         self._stop_requested = False
         self._ui_mounted = False
+        self._selected_llm_provider: Optional[str] = None
+
+    def get_css_variables(self) -> dict[str, str]:
+        variables = super().get_css_variables()
+        variables.update(_PALETTES[self.color_name])
+        return variables
+
+    def _change_color(self, name: str) -> str:
+        normalized = " ".join(name.strip().lower().replace("-", " ").replace("_", " ").split())
+        if not normalized:
+            return f"Current color: {self.color_name}. Available: {', '.join(_PALETTES)}."
+        if normalized not in _PALETTES:
+            return f"Unknown color {name!r}. Choose: {', '.join(_PALETTES)}."
+        self.color_name = normalized
+        self.refresh_css(animate=False)
+        return f"Color changed to {normalized}."
+
+    def _set_color_from_session(self, name: str) -> str:
+        return self.call_from_thread(self._change_color, name)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="topbar"):
@@ -235,7 +321,7 @@ class MailerTuiApp(App[int]):
         with Horizontal(id="composer-row"):
             yield Static("you", id="prompt-label")
             yield Input(placeholder="Type a message or /command", id="composer")
-        yield Static("Ctrl+C interrupt   /help   /connect   /login   /classify   /review   /exit", id="command-hints")
+        yield Static("Ctrl+C interrupt   /help   /connect   /login   /color   /classify   /review   /exit", id="command-hints")
         with Horizontal(id="status-row"):
             yield Static(self.status_text, id="status")
             yield Static("Mailbox changes only after /apply", id="safety")
@@ -273,20 +359,26 @@ class MailerTuiApp(App[int]):
             widget.set_class(short, "short")
         if short and width < 56:
             self.query_one("#command-hints", Static).update(
-                "Read-only until /apply | /help"
+                "/help for commands | read-only until /apply"
             )
         elif short:
             self.query_one("#command-hints", Static).update(
-                "Read-only until /apply | /help /connect /login /exit"
+                "/help /connect /login /color /exit | read-only until /apply"
             )
         else:
             self.query_one("#command-hints", Static).update(
-                "Ctrl+C interrupt   /help   /connect   /login   /classify   /review   /exit"
+                "Ctrl+C interrupt   /help   /connect   /login   /color   /classify   /review   /exit"
             )
 
     def _drive_session(self) -> None:
         try:
-            result = self.session(self._read, self._write, self._read_secret, self._refresh_status)
+            result = self.session(
+                self._read,
+                self._write,
+                self._read_secret,
+                self._refresh_status,
+                self._set_color_from_session,
+            )
         except KeyboardInterrupt:
             result = 130
         except Exception as exc:
@@ -322,10 +414,11 @@ class MailerTuiApp(App[int]):
             placeholder = "API key is hidden"
         elif is_message:
             guide = "Type a request, or choose a slash command below."
-            placeholder = "Type a message or /command"
+            placeholder = "Try /help or /color navy blue"
         else:
             guide = request.prompt.strip() or "Enter the requested confirmation below."
-            placeholder = "Type the requested value and press Enter"
+            example = self._example_for_prompt(request.prompt)
+            placeholder = f"Example: {example}" if example else "Type the requested value and press Enter"
         self.query_one("#prompt-guide", Static).update(guide)
         self.query_one("#prompt-label", Static).update(label)
         composer = self.query_one("#composer", Input)
@@ -333,6 +426,27 @@ class MailerTuiApp(App[int]):
         composer.placeholder = placeholder
         composer.disabled = False
         composer.focus()
+
+    def _example_for_prompt(self, prompt: str) -> Optional[str]:
+        normalized = prompt.lower()
+        if "base url" in normalized or normalized == "url":
+            if self._selected_llm_provider == "ollama_external":
+                return "http://localhost:11434/v1"
+            return "https://api.example.com/v1"
+        examples = (
+            (("provider",), "openai_compatible"),
+            (("api key",), None),
+            (("model number", "choose a model", "model:"), "1"),
+            (("gmail account", "account name"), "personal"),
+            (("credentials json", "credentials.json"), "~/Downloads/credentials.json"),
+            (("oauth token", "token file"), "~/.local/state/mailer/gmail-token.json"),
+            (("type apply", "rewrite"), "APPLY"),
+            (("type delete", "permanently empty"), "DELETE"),
+        )
+        for markers, example in examples:
+            if any(marker in normalized for marker in markers):
+                return example
+        return None
 
     def _handle_input_submitted(self, event: Input.Submitted) -> None:
         request = self._active_request
@@ -352,13 +466,19 @@ class MailerTuiApp(App[int]):
     def _append_user_input(self, value: str) -> None:
         entry = f"You: {value}"
         self.transcript_entries.append(entry)
+        normalized = value.strip().lower()
+        if normalized in {"openai_compatible", "ollama_external"}:
+            self._selected_llm_provider = normalized
+        colors = _PALETTES[self.color_name]
         self.query_one("#transcript", RichLog).write(
-            Text.assemble(("You  ", "#5EA8FF"), (value, "#D9E5F2"))
+            Text.assemble(("You  ", colors["accent"]), (value, colors["text"]))
         )
 
     def _append_output(self, value: str) -> None:
         self.transcript_entries.append(value)
-        self.query_one("#transcript", RichLog).write(Text(value, style="#D9E5F2"))
+        self.query_one("#transcript", RichLog).write(
+            Text(value, style=_PALETTES[self.color_name]["text"])
+        )
 
     def _write(self, *values: object, sep: str = " ", end: str = "\n", **_kwargs) -> None:
         text = sep.join(str(value) for value in values) + end

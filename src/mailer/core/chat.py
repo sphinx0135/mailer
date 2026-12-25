@@ -282,7 +282,7 @@ def parse_chat_input(line: str) -> ChatCommand:
         return ChatCommand("exit")
     if cmd in {"/help", "/?"}:
         return ChatCommand("help")
-    if cmd in {"/connect", "/login"}:
+    if cmd in {"/connect", "/login", "/color"}:
         return ChatCommand(cmd.lstrip("/"), arg)
     if cmd in {"/classify", "/review", "/report", "/apply", "/policy", "/clear"}:
         return ChatCommand(cmd.lstrip("/"), arg)

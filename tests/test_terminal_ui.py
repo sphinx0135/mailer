@@ -23,7 +23,7 @@ def test_full_screen_ui_renders_transcript_composer_and_status():
 def test_full_screen_ui_routes_input_and_does_not_echo_api_keys():
     received = []
 
-    def session(input_fn, _output_fn, password_fn, _refresh_status):
+    def session(input_fn, _output_fn, password_fn, _refresh_status, _set_color):
         received.append(input_fn("mailer> "))
         received.append(password_fn("API key: "))
         return 0
@@ -55,7 +55,7 @@ def test_setup_question_is_shown_as_an_instruction_above_the_composer():
     answers = []
     question = "Choose a provider: enter openai_compatible or ollama_external."
 
-    def session(input_fn, output_fn, _password_fn, _refresh_status):
+    def session(input_fn, output_fn, _password_fn, _refresh_status, _set_color):
         command = input_fn("mailer> ")
         output_fn(f"Starting setup for {command}.")
         answers.append(input_fn(question))
@@ -78,8 +78,82 @@ def test_setup_question_is_shown_as_an_instruction_above_the_composer():
             await pilot.pause()
 
             assert guide_text == question
-            assert placeholder == "Type the requested value and press Enter"
+            assert placeholder == "Example: openai_compatible"
             assert answers == ["ollama_external"]
+
+    asyncio.run(interact())
+
+
+def test_input_field_shows_a_relevant_example_for_provider_questions():
+    def session(input_fn, _output_fn, _password_fn, _refresh_status, _set_color):
+        input_fn("Provider: enter openai_compatible or ollama_external:")
+        return 0
+
+    async def interact():
+        app = MailerTuiApp(session=session)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer", Input)
+            assert composer.placeholder == "Example: openai_compatible"
+            await pilot.press("ctrl+c")
+
+    asyncio.run(interact())
+
+
+def test_ollama_selection_changes_the_url_example():
+    def session(input_fn, _output_fn, _password_fn, _refresh_status, _set_color):
+        input_fn("Provider: enter openai_compatible or ollama_external:")
+        input_fn("Base URL:")
+        return 0
+
+    async def interact():
+        app = MailerTuiApp(session=session)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer", Input)
+            assert composer.placeholder == "Example: openai_compatible"
+            composer.value = "ollama_external"
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert composer.placeholder == "Example: http://localhost:11434/v1"
+            await pilot.press("ctrl+c")
+
+    asyncio.run(interact())
+
+
+def test_color_command_updates_the_terminal_palette():
+    def session(input_fn, output_fn, _password_fn, _refresh_status, set_color):
+        from mailer.core.chat import parse_chat_input
+
+        command = parse_chat_input(input_fn("mailer> "))
+        output_fn(set_color(command.arg))
+        return 0
+
+    async def interact():
+        app = MailerTuiApp(session=session)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            composer = app.query_one("#composer", Input)
+            composer.value = "/color black"
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert app.color_name == "black"
+            assert app.get_css_variables()["base"] == "#101114"
+            assert "Color changed to black." in app.transcript_entries
+
+    asyncio.run(interact())
+
+
+def test_unknown_color_keeps_the_current_palette():
+    async def interact():
+        app = MailerTuiApp()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            result = app._change_color("ultraviolet")
+            assert result.startswith("Unknown color")
+            assert app.color_name == "navy blue"
 
     asyncio.run(interact())
 
