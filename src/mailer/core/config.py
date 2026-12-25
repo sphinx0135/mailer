@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .models import Category
 
@@ -170,3 +172,56 @@ def save_config(path: Path, cfg: AppConfig) -> None:
 
 def default_config_path() -> Path:
     return default_config_dir() / "config.json"
+
+
+def is_local_llm_host(host: str | None) -> bool:
+    """True for localhost, 127.0.0.0/8, ::1, or empty (unparseable handled by caller)."""
+    if not host:
+        return False
+    host = host.strip().lower().strip("[]")
+    if host == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr in ipaddress.ip_network("127.0.0.0/8")
+    return addr == ipaddress.IPv6Address("::1")
+
+
+def remote_llm_host(base_url: str, *, managed: bool = False) -> str | None:
+    """Return the non-local hostname for an LLM endpoint, or None if local/mock."""
+    if managed or not base_url:
+        return None
+    try:
+        host = urlsplit(base_url).hostname
+    except ValueError:
+        return None
+    if is_local_llm_host(host):
+        return None
+    return host
+
+
+def remote_llm_notice(base_url: str, *, managed: bool = False) -> str | None:
+    host = remote_llm_host(base_url, managed=managed)
+    if host is None:
+        return None
+    return (
+        f"Notice: sender, subject and preview text are sent to `{host}`. "
+        "Use a local Ollama model to keep everything on this machine."
+    )
+
+
+def insecure_api_key_warning(base_url: str, *, managed: bool = False) -> str | None:
+    """Warn when an API key would be sent in cleartext to a non-local http:// host."""
+    if managed or not base_url:
+        return None
+    try:
+        parsed = urlsplit(base_url)
+    except ValueError:
+        return None
+    host = remote_llm_host(base_url)
+    if host is None or parsed.scheme.lower() != "http":
+        return None
+    return f"Warning: this plain http:// URL sends your API key unencrypted to `{host}`."

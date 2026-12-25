@@ -44,7 +44,9 @@ def _render_progress(
     info: dict,
     output_fn: Callable[..., None] = print,
 ) -> None:
-    if event == "llm_batch_start":
+    if event == "remote_llm_notice":
+        output_fn(info.get("notice", ""))
+    elif event == "llm_batch_start":
         output_fn(f"[classify] LLM batch {info.get('index', 0) + 1} ({info.get('batch_size', 0)} messages)...")
     elif event == "apply_item_done":
         output_fn(f"[apply] {info.get('index',0)+1}/{info.get('total',0)} {info.get('message_id')} -> {info.get('status')}")

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from . import __version__
-from .core.config import AppConfig, ConfigError, config_to_dict, default_config_path, default_state_dir, load_config, save_config
+from .core.config import AppConfig, ConfigError, config_to_dict, default_config_path, default_state_dir, insecure_api_key_warning, load_config, remote_llm_notice, save_config
 from .core.audit import audit_event
 from .core.doctor import run_doctor
 from .core.engine import TAGGING_MODE, apply_chat_overrides, apply_planned_actions, classify_messages, plan_apply, preview_chat_overrides, undo_run
@@ -268,6 +268,11 @@ def _connect(
             api_key_was_entered = bool(entered_key)
             api_key = entered_key or get_llm_api_key(provider=llm_provider, env_name=cfg.llm.api_key_env)
 
+    if api_key and llm_provider == "openai_compatible":
+        warning = insecure_api_key_warning(cfg.llm.base_url)
+        if warning:
+            output_fn(warning)
+
     output_fn("Checking the provider and loading available models...")
     models = list_models(cfg.llm, api_key=api_key)
     output_fn("Choose a model by entering its number:")
@@ -326,6 +331,24 @@ def _login(config_path: Path, *, json_output: bool = False, input_fn=None, outpu
     audit_event("login.config_written", ok=True, details={"provider": "gmail", "account_id": cfg.provider.account_id})
     output_fn(f"Gmail connected: {cfg.provider.account_id}")
     return 0
+
+
+def _remote_notice(cfg: AppConfig, llm_name: str) -> str | None:
+    if llm_name == "mock" or cfg.llm.provider == "ollama_managed":
+        return None
+    return remote_llm_notice(cfg.llm.base_url)
+
+
+def _emit_remote_notice(cfg: AppConfig, llm_name: str, *, as_json: bool, progress=None) -> None:
+    notice = _remote_notice(cfg, llm_name)
+    if notice is None:
+        return
+    if as_json:
+        print(notice, file=sys.stderr)
+    elif progress is not None:
+        progress("remote_llm_notice", {"notice": notice})
+    else:
+        print(notice)
 
 
 def _make_classifier(cfg: AppConfig, name: str, *, policy_text: str = ""):
@@ -519,6 +542,7 @@ class CliChatRunner:
             cfg.llm.provider if cfg.llm.model and cfg.llm.provider in {"openai_compatible", "ollama_external"} else "mock"
         )
         classifier = _make_classifier(cfg, llm_name, policy_text=policy_text)
+        _emit_remote_notice(cfg, llm_name, as_json=self.json_output, progress=progress)
         conn = self._conn()
         try:
             result = _run_classify_path(
@@ -1034,6 +1058,7 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                     runtime_note = runtime_status.detail
 
                 classifier = _make_classifier(cfg, llm_name, policy_text=policy_text)
+                _emit_remote_notice(cfg, llm_name, as_json=args.json)
                 def _progress(event, info):
                     if args.json or args.quiet or args.plain or (not sys.stdout.isatty()):
                         return
