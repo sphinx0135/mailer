@@ -65,28 +65,31 @@ def run_chat_repl(
     status_provider: Optional[Callable[[], str]] = None,
 ) -> int:
     if use_tui:
-        from .terminal_ui import run_terminal_chat
+        try:
+            from .terminal_ui import run_terminal_chat
+        except ImportError:
+            print("Full-screen UI unavailable; using plain mode.")
+        else:
+            def session(input_fn, output_fn, password_fn, refresh_status, set_color):
+                return _run_chat_session(
+                    runner,
+                    default_limit=default_limit,
+                    on_connect=on_connect,
+                    on_login=on_login,
+                    on_color=on_color or set_color,
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                    password_fn=password_fn,
+                    refresh_status=refresh_status,
+                    show_banner=False,
+                )
 
-        def session(input_fn, output_fn, password_fn, refresh_status, set_color):
-            return _run_chat_session(
-                runner,
-                default_limit=default_limit,
-                on_connect=on_connect,
-                on_login=on_login,
-                on_color=on_color or set_color,
-                input_fn=input_fn,
-                output_fn=output_fn,
-                password_fn=password_fn,
-                refresh_status=refresh_status,
-                show_banner=False,
+            return run_terminal_chat(
+                session,
+                status_text=status_text,
+                status_provider=status_provider,
+                stop_fn=getattr(runner, "request_stop", None),
             )
-
-        return run_terminal_chat(
-            session,
-            status_text=status_text,
-            status_provider=status_provider,
-            stop_fn=getattr(runner, "request_stop", None),
-        )
     return _run_chat_session(
         runner,
         default_limit=default_limit,

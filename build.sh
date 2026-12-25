@@ -26,11 +26,27 @@ fi
 echo "[check] Python/PyInstaller"
 "${python_cmd[@]}" -m PyInstaller --version >/dev/null
 
+echo "[check] provider SDKs"
+missing_sdks=()
+for module in googleapiclient google_auth_oauthlib msal; do
+    if ! "${python_cmd[@]}" -c "import ${module}" >/dev/null 2>&1; then
+        missing_sdks+=("$module")
+    fi
+done
+if [[ ${#missing_sdks[@]} -gt 0 ]]; then
+    echo "Missing provider SDK modules: ${missing_sdks[*]}" >&2
+    echo "Install them with: python -m pip install -e \".[gmail,graph]\"" >&2
+    exit 1
+fi
+
 echo "[check] tests"
-PYTHONPATH=src "${python_cmd[@]}" -m pytest -q
+if ! PYTHONPATH=src "${python_cmd[@]}" -m pytest -q; then
+    echo "Tests failed (or pytest is missing). Install test dependencies with: python -m pip install -e \".[dev]\"" >&2
+    exit 1
+fi
 
 echo "[build] clean"
-rm -rf build dist mailer.spec
+rm -rf build dist
 find src tests -type d \( -name '__pycache__' -o -name '.pytest_cache' \) -prune -exec rm -rf {} + 2>/dev/null || true
 
 echo "[build] pyinstaller (onefile)"

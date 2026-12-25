@@ -8,18 +8,7 @@ version = "1.0.0"
 description = "Inbox triage CLI (spec-driven implementation in progress)"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["keyring>=24.0.0", "textual>=1.0.0"]
-
-[project.optional-dependencies]
-gmail = [
-  "google-api-python-client>=2.0.0",
-  "google-auth-httplib2>=0.2.0",
-  "google-auth-oauthlib>=1.0.0",
-]
-graph = [
-  "msal>=1.28.0",
-  "requests>=2.31.0",
-]
+dynamic = ["dependencies", "optional-dependencies"]
 
 [project.scripts]
 mailer = "mailer.cli:main"
@@ -29,6 +18,14 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.dynamic.optional-dependencies]
+gmail = {file = ["requirements-gmail.txt"]}
+graph = {file = ["requirements-graph.txt"]}
+dev = {file = ["requirements-dev.txt"]}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

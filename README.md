@@ -58,23 +58,18 @@ python -m pip install -e .
 python -m mailer --help
 ```
 
-`requirements.txt` is also available for a full development install, including the terminal UI and optional Gmail/Graph packages:
+Dependencies come from `requirements.txt` (core), `requirements-gmail.txt`, `requirements-graph.txt` and `requirements-dev.txt`; `pyproject.toml` reads them for package metadata.
 
+Optional provider extras (needed for Gmail and Microsoft Graph, and for building the Windows executable):
+ 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -e ".[gmail,graph]"
 ```
  
-Optional provider extras:
+Install test dependencies and run the tests:
  
 ```bash
-python -m pip install -e ".[gmail]"
-python -m pip install -e ".[graph]"
-```
- 
-Run the tests:
- 
-```bash
-python -m pip install pytest
+python -m pip install -e ".[dev]"
 python -m pytest -q
 ```
  
@@ -203,7 +198,7 @@ Mailer requests the full `https://mail.google.com/` scope so it can permanently 
 Install the build tools:
  
 ```powershell
-python -m pip install pyinstaller
+python -m pip install -e ".[gmail,graph]" pyinstaller
 winget install --id JRSoftware.InnoSetup -e
 ```
  
