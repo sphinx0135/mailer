@@ -7,7 +7,7 @@ from typing import Sequence
 
 from ..core.config import LLMConfig
 from ..core.models import Category, Classification, DecisionSource, NormalizedMessage
-from ..core.secrets import get_llm_api_key
+from ..core.secrets import get_llm_api_key, redact_error_text
 from .base import Classifier, LLMResponse
 from .parser import parse_classification_response
 
@@ -32,11 +32,12 @@ def list_models(config: LLMConfig, *, api_key: str | None = None) -> list[str]:
         with urllib.request.urlopen(request, timeout=config.timeout_seconds) as response:
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="replace").strip()
+        detail = redact_error_text(e.read().decode("utf-8", errors="replace").strip(), secrets=[api_key])
         suffix = f": {detail}" if detail else ""
-        raise LLMConnectionError(f"Model discovery failed with HTTP {e.code}{suffix}") from e
+        raise LLMConnectionError(f"Model discovery failed with HTTP {e.code}{suffix}") from None
     except urllib.error.URLError as e:
-        raise LLMConnectionError(f"Could not connect to the LLM endpoint: {e.reason}") from e
+        reason = redact_error_text(e.reason, secrets=[api_key])
+        raise LLMConnectionError(f"Could not connect to the LLM endpoint: {reason}") from None
     except json.JSONDecodeError as e:
         raise LLMConnectionError("LLM model discovery returned invalid JSON.") from e
     models = data.get("data") if isinstance(data, dict) else None

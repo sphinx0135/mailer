@@ -24,7 +24,7 @@ from .llm.mock import MockClassifier
 from .llm.openai_compatible import OpenAICompatibleClassifier, list_models
 from .runtime.ollama import OllamaConfig, OllamaRuntime, cleanup_stale_lockfiles
 from .providers.imap import IMAPConfig, IMAPProvider
-from .core.secrets import get_llm_api_key, get_secret, store_llm_api_key
+from .core.secrets import get_llm_api_key, get_secret, redact_error_text, store_llm_api_key
 from .storage.db import connect, default_db_path, delete_sender_rule, get_message, init_db, list_messages_for_run_view, list_sender_rules, upsert_sender_rule
 
 
@@ -528,7 +528,7 @@ class CliChatRunner:
         try:
             messages = _fetch_provider_messages(cfg, limit)
         except Exception as e:
-            return ClassifyResult(ok=False, run_id=run_id, error=f"{type(e).__name__}: {e}")
+            return ClassifyResult(ok=False, run_id=run_id, error=redact_error_text(f"{type(e).__name__}: {e}"))
         conn = self._conn()
         try:
             original_total = len(messages)
@@ -551,7 +551,7 @@ class CliChatRunner:
                 fetched=original_total, progress=progress, overrides=overrides, should_stop=self._should_stop,
             )
         except Exception as e:
-            return ClassifyResult(ok=False, run_id=run_id, error=f"{type(e).__name__}: {e}")
+            return ClassifyResult(ok=False, run_id=run_id, error=redact_error_text(f"{type(e).__name__}: {e}"))
         finally:
             conn.close()
         return ClassifyResult(ok=True, run_id=result["run_id"], counts=dict(result.get("counts", {})), fetched=original_total, interrupted=bool(result.get("interrupted")))
@@ -623,7 +623,7 @@ class CliChatRunner:
             conn.commit()
             return ApplyResult(ok=True, run_id=str(result.get("run_id") or ""), counts=dict(result.get("counts", {})), interrupted=bool(result.get("interrupted")), resumed=bool(result.get("resumed")))
         except Exception as e:
-            return ApplyResult(ok=False, error=f"{type(e).__name__}: {e}")
+            return ApplyResult(ok=False, error=redact_error_text(f"{type(e).__name__}: {e}"))
         finally:
             try:
                 provider.close()
@@ -644,7 +644,7 @@ class CliChatRunner:
             conn.commit()
             return UndoResult(ok=True, counts=dict(result.get("counts", {})))
         except Exception as e:
-            return UndoResult(ok=False, error=f"{type(e).__name__}: {e}")
+            return UndoResult(ok=False, error=redact_error_text(f"{type(e).__name__}: {e}"))
         finally:
             try:
                 provider.close()
@@ -699,7 +699,7 @@ class CliChatRunner:
             provider.authenticate()
             return _preview_clean_trash_with_provider(cfg, provider, spec)
         except Exception as e:
-            return CleanTrashPreview(ok=False, error=f"{type(e).__name__}: {e}")
+            return CleanTrashPreview(ok=False, error=redact_error_text(f"{type(e).__name__}: {e}"))
         finally:
             try:
                 provider.close()
@@ -727,7 +727,7 @@ class CliChatRunner:
             res.count = preview.count
             return res
         except Exception as e:
-            return CleanTrashResult(ok=False, error=f"{type(e).__name__}: {e}")
+            return CleanTrashResult(ok=False, error=redact_error_text(f"{type(e).__name__}: {e}"))
         finally:
             try:
                 provider.close()
@@ -1345,14 +1345,16 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
         print(f"{args.command}: not implemented yet")
         return 2
     except ConfigError as e:
-        audit_event("cli.config_error", ok=False, details={"command": getattr(args, 'command', None), "error": str(e)[:200]})
-        _emit({"ok": False, "error": str(e), "config_path": str(config_path)}, as_json=getattr(args, 'json', False))
+        safe_error = redact_error_text(str(e))
+        audit_event("cli.config_error", ok=False, details={"command": getattr(args, 'command', None), "error": safe_error})
+        _emit({"ok": False, "error": safe_error, "config_path": str(config_path)}, as_json=getattr(args, 'json', False))
         return 2
     except KeyboardInterrupt:
         audit_event("cli.interrupted", ok=False, details={"command": getattr(args, 'command', None)})
         _emit({"ok": False, "error": "interrupted"}, as_json=getattr(args, 'json', False))
         return 130
     except Exception as e:
-        audit_event("cli.error", ok=False, details={"command": getattr(args, 'command', None), "type": type(e).__name__, "error": str(e)[:200]})
-        _emit({"ok": False, "error": f"{type(e).__name__}: {e}"}, as_json=getattr(args, 'json', False))
+        safe_error = redact_error_text(f"{type(e).__name__}: {e}")
+        audit_event("cli.error", ok=False, details={"command": getattr(args, 'command', None), "type": type(e).__name__, "error": safe_error})
+        _emit({"ok": False, "error": safe_error}, as_json=getattr(args, 'json', False))
         return 1

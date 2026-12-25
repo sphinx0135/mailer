@@ -5,6 +5,8 @@ from typing import Callable, Optional
 
 from rich.text import Text
 from textual import events
+
+from .core.secrets import redact_error_text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import Input, RichLog, Static
@@ -388,7 +390,7 @@ class MailerTuiApp(App[int]):
         except KeyboardInterrupt:
             result = 130
         except Exception as exc:
-            self._write(f"Error: {type(exc).__name__}: {exc}")
+            self._write(f"Error: {redact_error_text(f'{type(exc).__name__}: {exc}')}")
             result = 1
         self.call_from_thread(self.exit, result)
 

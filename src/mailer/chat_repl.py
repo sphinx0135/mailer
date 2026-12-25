@@ -12,6 +12,7 @@ from .core.chat import (
     parse_clean_trash_spec,
 )
 from .core.models import IntendedAction
+from .core.secrets import redact_error_text
 
 
 _CHAT_HELP = """\
@@ -340,7 +341,7 @@ def _run_chat_session(
                 output_fn()
                 return 130
             except Exception as e:
-                output_fn(f"Error: {type(e).__name__}: {e}")
+                output_fn(f"Error: {redact_error_text(f'{type(e).__name__}: {e}')}")
                 continue
     finally:
         try:
