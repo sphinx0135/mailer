@@ -171,7 +171,7 @@ def test_no_tracked_mailer_spec_and_no_duplicate_dependency_declarations():
     ).stdout.splitlines()
     assert "mailer.spec" not in tracked
     for path in tracked:
-        if path.endswith((".py", ".sh", ".ps1", ".toml", ".md", ".txt")):
+        if not path.startswith("tests/") and path.endswith((".py", ".sh", ".ps1", ".toml", ".md", ".txt")):
             content = (ROOT / path).read_text(encoding="utf-8", errors="replace")
             assert "mailer.spec" not in content
     assert "mailer.spec" in (ROOT / ".gitignore").read_text(encoding="utf-8")

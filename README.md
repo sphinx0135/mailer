@@ -2,7 +2,7 @@
  
 Mailer is a command-line tool for triaging a large inbox. It classifies your messages, shows you a plan you can review, and changes your mailbox **only after you explicitly confirm**. Everything is undoable except permanently emptying Trash.
  
-> **Status: early preview (v0.1.0).** IMAP is the most complete path. Gmail and Microsoft Graph are included but have not yet been validated against live accounts. Try Mailer on a test account, or a small slice of mail, before pointing it at an inbox you care about. See [Status](#status).
+> **Status: v1.0.0.** IMAP is the most complete path. Gmail and Microsoft Graph are included but have not yet been validated against live accounts. Try Mailer on a test account, or a small slice of mail, before pointing it at an inbox you care about. See [Status](#status).
  
 ## Features
  
@@ -126,7 +126,11 @@ Global flags: `--json`, `--plain`, `--no-color`, `--quiet`, `--verbose`.
  
 ## Chat mode
  
-Run `mailer` in a terminal, or use `mailer chat` to open the workspace explicitly. It has a scrollable conversation, a persistent composer, and a live instruction above the composer that explains exactly what the current step needs. Input fields include examples where useful; API keys stay masked while typing. The layout reflows for narrow or short terminals. The footer shows the configured mail/model and reminds you that mailbox changes wait for `/apply`. With `--plain` or `--no-color`, Mailer uses the line-based prompt.
+Run `mailer` in a terminal, or use `mailer chat` to open the workspace explicitly. It has a scrollable conversation, a persistent composer, and a live instruction above the composer that explains exactly what the current step needs. Input fields include examples where useful; API keys stay masked while typing. The layout reflows for narrow or short terminals. The footer shows the configured mail/model and reminds you that mailbox changes wait for `/apply`. With `--plain`, `--no-color`, or a non-interactive terminal, Mailer uses the line-based prompt instead; if the full-screen UI cannot be loaded, it prints `Full-screen UI unavailable; using plain mode.` and falls back to the plain prompt.
+
+Use `/connect` to configure an LLM endpoint and `/login` to connect Gmail. API keys entered in `/connect` are stored in the OS keyring, never the config file. When the configured endpoint is not local, Mailer prints a one-line notice before the first AI call stating that sender, subject and optional preview text are sent to that host. `/connect` also warns if a plain `http://` remote URL would send your API key unencrypted. A local Ollama model or managed Ollama instance prints no notice.
+
+Ctrl+C while a `/classify` or `/apply` is running stops after the current batch, commits what is done, and prints the `--run-id` command to resume; pressing Ctrl+C again repeats the stop message instead of killing the operation. Ctrl+C at an input prompt cancels the prompt. In plain mode, the existing `KeyboardInterrupt` behavior is unchanged.
  
 Plain text becomes a triage instruction for the next `/classify`. Slash commands do exact things:
  
@@ -215,11 +219,12 @@ The installer is per-user and needs no admin rights. It installs to `%LOCALAPPDA
 If `ISCC.exe` is not found after installing Inno Setup, reopen your terminal and build again.
  
 ## Status
- 
-Active development. Current state:
- 
-- **Working:** IMAP flow, classification pipeline, sender cache, chat mode, protected-mail guards, undo and audit trail, managed Ollama for one-shot `classify`.
+
+Version 1.0.0. Current state:
+
+- **Working:** IMAP flow, classification pipeline, sender cache, full-screen chat workspace with plain fallback, `/connect`, `/login`, `/color`, keyring API keys, protected-mail guards, undo and audit trail, managed Ollama for one-shot `classify`.
 - **Pending:** live Gmail OAuth and quota testing, Microsoft Graph hardening, Windows installer verification on more machines.
+- **Not yet enforced:** the `exclusions` list in the config (senders or labels never sent to external providers) is parsed but not applied when building AI prompts. Until it is implemented, avoid pointing a remote AI endpoint at a mailbox with senders or labels you want withheld.
 - **Chat mode** does not start a managed Ollama instance. Use `mailer classify --use-local-model` for that.
  
 See `RELEASE_NOTES.md` for what's in this version.

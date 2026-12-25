@@ -50,7 +50,7 @@ rm -rf build dist
 find src tests -type d \( -name '__pycache__' -o -name '.pytest_cache' \) -prune -exec rm -rf {} + 2>/dev/null || true
 
 echo "[build] pyinstaller (onefile)"
-"${python_cmd[@]}" -m PyInstaller --noconfirm --clean --name mailer --onefile --console --paths src --collect-submodules mailer src/mailer/__main__.py
+"${python_cmd[@]}" -m PyInstaller --noconfirm --clean --name mailer --onefile --console --paths src --collect-submodules mailer --add-data "pyproject.toml;." src/mailer/__main__.py
 
 if [[ ! -f dist/mailer.exe ]]; then
     echo "Build finished, but dist/mailer.exe was not created." >&2
