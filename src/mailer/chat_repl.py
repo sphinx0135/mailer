@@ -82,6 +82,7 @@ def run_chat_repl(
             session,
             status_text=status_text,
             status_provider=status_provider,
+            stop_fn=getattr(runner, "request_stop", None),
         )
     return _run_chat_session(
         runner,

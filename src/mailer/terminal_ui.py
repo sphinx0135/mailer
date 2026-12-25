@@ -92,6 +92,9 @@ class _InputRequest:
         self.answer: Queue[object] = Queue(maxsize=1)
 
 
+StopFn = Callable[[], None]
+
+
 class MailerTuiApp(App[int]):
     CSS = """
     Screen {
@@ -282,15 +285,18 @@ class MailerTuiApp(App[int]):
         *,
         status_text: str = "Mail not configured | Model not configured",
         status_provider: Optional[Callable[[], str]] = None,
+        stop_fn: Optional[StopFn] = None,
     ):
         self.color_name = "navy blue"
         super().__init__()
         self.session = session
         self.status_text = status_text
         self.status_provider = status_provider
+        self.stop_fn = stop_fn
         self.transcript_entries: list[str] = []
         self._active_request: Optional[_InputRequest] = None
         self._stop_requested = False
+        self._stop_notice_shown = False
         self._ui_mounted = False
         self._selected_llm_provider: Optional[str] = None
 
@@ -393,8 +399,6 @@ class MailerTuiApp(App[int]):
         return self._request_input(prompt, secret=True)
 
     def _request_input(self, prompt: str, *, secret: bool) -> str:
-        if self._stop_requested:
-            raise KeyboardInterrupt
         request = _InputRequest(prompt, secret=secret)
         self.call_from_thread(self._present_prompt, request)
         answer = request.answer.get()
@@ -407,6 +411,7 @@ class MailerTuiApp(App[int]):
 
     def _present_prompt(self, request: _InputRequest) -> None:
         self._active_request = request
+        self._stop_requested = False
         is_message = request.prompt.strip() in {"", "mailer>"}
         label = "private" if request.secret else ("you" if is_message else "answer")
         if request.secret:
@@ -494,15 +499,23 @@ class MailerTuiApp(App[int]):
         self.query_one("#status", Static).update(status)
 
     def action_interrupt(self) -> None:
-        self._stop_requested = True
         request = self._active_request
         if request is not None:
             self._active_request = None
             request.answer.put(_CANCEL_INPUT)
-        elif self.session is not None:
+            return
+        if self.session is not None:
+            if self.stop_fn is not None:
+                if not self._stop_requested:
+                    self._stop_requested = True
+                    self.stop_fn()
+                self._append_output("Stopping after the current batch...")
+                return
+            self._stop_requested = True
             self._append_output("Waiting for the current operation to finish before exiting.")
-        elif self.session is None:
-            self.exit(130)
+            return
+        self._stop_requested = True
+        self.exit(130)
 
 
 def run_terminal_chat(
@@ -510,9 +523,11 @@ def run_terminal_chat(
     *,
     status_text: str,
     status_provider: Optional[Callable[[], str]] = None,
+    stop_fn: Optional[StopFn] = None,
 ) -> int:
     return MailerTuiApp(
         session,
         status_text=status_text,
         status_provider=status_provider,
+        stop_fn=stop_fn,
     ).run()

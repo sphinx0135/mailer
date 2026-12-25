@@ -400,14 +400,14 @@ def _filter_classify_messages(
 def _run_classify_path(
     *, conn, cfg: AppConfig, messages: Sequence[NormalizedMessage], classifier,
     run_id: str, llm_label: str, skipped_existing: int, fetched: int,
-    progress=None, overrides=None,
+    progress=None, overrides=None, should_stop=None,
 ) -> dict[str, Any]:
     """Single classify implementation shared by the CLI command and the chat adapter."""
     audit_event("classify.start", details={"run_id": run_id, "total": len(messages), "skipped_existing": skipped_existing, "fetched": fetched, "llm": llm_label})
     result = classify_messages(
         conn=conn, cfg=cfg, messages=messages, classifier=classifier,
         tagging_mode=TAGGING_MODE, mode="classify-dry-run", run_id=run_id,
-        progress=progress, overrides=overrides,
+        progress=progress, overrides=overrides, should_stop=should_stop,
     )
     conn.commit()
     audit_event(
@@ -460,6 +460,7 @@ def _apply_clean_trash_with_provider(provider, spec: CleanTrashSpec) -> CleanTra
 
 class CliChatRunner:
     def __init__(self, *, config_path: Path, db_path: Path, json_output: bool = False, plain: bool = True, quiet: bool = False, verbose: bool = False, no_color: bool = True, llm: str | None = None):
+        import threading
         self.config_path = config_path
         self.db_path = db_path
         self.json_output = json_output
@@ -469,6 +470,16 @@ class CliChatRunner:
         self.no_color = no_color
         self.llm = llm
         self._closed = False
+        self._stop_event = threading.Event()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def _reset_stop(self) -> None:
+        self._stop_event.clear()
+
+    def _should_stop(self) -> bool:
+        return self._stop_event.is_set()
 
     def _cfg(self):
         return _load_or_init_config(self.config_path)
@@ -485,6 +496,7 @@ class CliChatRunner:
 
     def classify(self, policy_text: str, overrides: dict[Category, IntendedAction] | None, limit: Optional[int], *, progress: Any = None) -> ClassifyResult:
         import uuid as _uuid
+        self._reset_stop()
         try:
             cfg = self._cfg()
         except ConfigError as e:
@@ -512,7 +524,7 @@ class CliChatRunner:
             result = _run_classify_path(
                 conn=conn, cfg=cfg, messages=messages, classifier=classifier,
                 run_id=run_id, llm_label="chat", skipped_existing=skipped_existing,
-                fetched=original_total, progress=progress, overrides=overrides,
+                fetched=original_total, progress=progress, overrides=overrides, should_stop=self._should_stop,
             )
         except Exception as e:
             return ClassifyResult(ok=False, run_id=run_id, error=f"{type(e).__name__}: {e}")
@@ -571,6 +583,7 @@ class CliChatRunner:
     def apply(self, limit: Optional[int], *, confirmed: bool = False, progress: Any = None) -> ApplyResult:
         if not confirmed:
             return ApplyResult(ok=False, error="Refusing to apply without confirmation.")
+        self._reset_stop()
         try:
             cfg = self._cfg()
         except ConfigError as e:
@@ -582,7 +595,7 @@ class CliChatRunner:
             plan = plan_apply(conn, cfg=cfg, limit=limit)
             if not plan:
                 return ApplyResult(ok=True, counts={"planned": 0, "applied": 0, "skipped": 0, "errors": 0, "refused": 0})
-            result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, mode="apply", progress=progress)
+            result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, mode="apply", progress=progress, should_stop=self._should_stop)
             conn.commit()
             return ApplyResult(ok=True, run_id=str(result.get("run_id") or ""), counts=dict(result.get("counts", {})), interrupted=bool(result.get("interrupted")), resumed=bool(result.get("resumed")))
         except Exception as e:
@@ -1036,7 +1049,7 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                     result = _run_classify_path(
                         conn=conn, cfg=cfg, messages=messages, classifier=classifier,
                         run_id=run_id, llm_label=llm_name, skipped_existing=skipped_existing,
-                        fetched=original_total, progress=_progress, overrides=overrides,
+                        fetched=original_total, progress=_progress, overrides=overrides, should_stop=None,
                     )
                 finally:
                     conn.close()
@@ -1265,7 +1278,7 @@ def main(argv: Sequence[str] | None = None, *, policy_text: str = "", overrides:
                     elif event == "apply_item_done":
                         print(f"[apply] {info.get('index',0)+1}/{info.get('total',0)} {info.get('message_id')} -> {info.get('status')}")
                 audit_event("apply.start", details={"run_id": args.run_id, "planned": len(plan)})
-                result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, run_id=args.run_id, progress=_progress)
+                result = apply_planned_actions(conn=conn, cfg=cfg, provider=provider, plan=plan, run_id=args.run_id, progress=_progress, should_stop=None)
             finally:
                 try:
                     provider.close()

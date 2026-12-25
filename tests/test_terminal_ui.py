@@ -122,6 +122,70 @@ def test_ollama_selection_changes_the_url_example():
     asyncio.run(interact())
 
 
+def test_ctrl_c_during_running_operation_requests_stop_without_exiting():
+    import threading
+
+    stop_calls: list[int] = []
+    operation_done = threading.Event()
+
+    def session(input_fn, output_fn, _password_fn, _refresh_status, _set_color):
+        output_fn("Working on /classify")
+        operation_done.wait(timeout=5)
+        output_fn("Interrupted. Resume with: mailer classify --run-id run-1")
+        input_fn("mailer> ")
+        return 0
+
+    async def interact():
+        app = MailerTuiApp(session=session, stop_fn=lambda: stop_calls.append(1))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert stop_calls == [1]
+            assert app.transcript_entries.count("Stopping after the current batch...") == 1
+            assert app.is_running
+
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert stop_calls == [1]
+            assert app.transcript_entries.count("Stopping after the current batch...") == 2
+            assert app.is_running
+
+            operation_done.set()
+            await pilot.pause()
+            assert "Interrupted. Resume with: mailer classify --run-id run-1" in app.transcript_entries
+            assert app.is_running
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+
+    asyncio.run(interact())
+
+
+def test_ctrl_c_at_input_prompt_still_cancels_prompt():
+    import threading
+
+    cancelled = threading.Event()
+
+    def session(input_fn, _output_fn, _password_fn, _refresh_status, _set_color):
+        try:
+            input_fn("mailer> ")
+        except KeyboardInterrupt:
+            cancelled.set()
+            raise
+        return 0
+
+    async def interact():
+        app = MailerTuiApp(session=session, stop_fn=lambda: None)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert cancelled.is_set()
+            assert app.return_value == 130
+
+    asyncio.run(interact())
+
+
 def test_color_command_updates_the_terminal_palette():
     def session(input_fn, output_fn, _password_fn, _refresh_status, set_color):
         from mailer.core.chat import parse_chat_input

@@ -4,10 +4,10 @@ import json
 import uuid
 from dataclasses import dataclass, fields
 from email.utils import parsedate_to_datetime
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from ..llm.base import Classifier
-from ..storage.db import finish_run, get_sender_rule, start_run, upsert_message, upsert_sender_rule
+from ..storage.db import finish_run, get_run, get_sender_rule, start_run, upsert_message, upsert_sender_rule
 from .config import AppConfig, config_to_dict
 from .models import (
     utc_now_iso,
@@ -218,6 +218,7 @@ def classify_messages(
     mode: str = "classify",
     progress=None,
     overrides: Optional[dict[Category, IntendedAction]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> dict[str, Any]:
     run_id = run_id or str(uuid.uuid4())
     config_snapshot = config_to_dict(cfg)
@@ -229,7 +230,8 @@ def classify_messages(
     if isinstance(llm_cfg, dict):
         llm_cfg.pop("managed_runtime", None)
 
-    start_run(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, mode=mode, config_snapshot=config_snapshot)
+    if get_run(conn, run_id) is None:
+        start_run(conn, run_id=run_id, provider=cfg.provider.type, account_id=cfg.provider.account_id, mode=mode, config_snapshot=config_snapshot)
 
     counts = {"total": len(messages), "cache_hits": 0, "llm_calls": 0, "classified": 0, "errors": 0}
     decisions: list[Decision] = []
@@ -266,6 +268,10 @@ def classify_messages(
     batch_size = max(1, cfg.llm.messages_per_call)
     try:
         for i in range(0, len(to_classify), batch_size):
+            if should_stop and should_stop():
+                interrupted = True
+                conn.commit()
+                break
             batch = to_classify[i : i + batch_size]
             if progress:
                 try:
@@ -589,6 +595,7 @@ def apply_planned_actions(
     run_id: Optional[str] = None,
     mode: str = "apply",
     progress=None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> dict[str, Any]:
     from ..storage.db import finish_run, get_run, list_actions_for_run, mark_message_applied, mark_message_error, record_action, start_run
     from ..core.contracts import ApplyActionRequest
@@ -704,6 +711,10 @@ def apply_planned_actions(
         if use_batch:
             chunk_size = 100  # checkpoint/resume-friendly; batchModify allows up to 1000 ids
             for i in range(0, len(work), chunk_size):
+                if should_stop and should_stop():
+                    interrupted = True
+                    conn.commit()
+                    break
                 chunk = work[i:i+chunk_size]
                 for e in chunk:
                     if progress:
@@ -737,6 +748,10 @@ def apply_planned_actions(
                     break
         else:
             for entry in work:
+                if should_stop and should_stop():
+                    interrupted = True
+                    conn.commit()
+                    break
                 if progress:
                     try:
                         progress("apply_item_start", {"index": entry["idx"], "total": len(plan), "message_id": entry["message_id"]})
