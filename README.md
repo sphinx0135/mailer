@@ -54,7 +54,7 @@ Mailer is a command-line tool for triaging a large inbox. It classifies your mes
 ## Install and run from source
  
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/sphinx0135/mailer.git
 cd mailer
 python -m pip install -e .
 python -m mailer --help
