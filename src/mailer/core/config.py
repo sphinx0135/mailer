@@ -174,6 +174,18 @@ def default_config_path() -> Path:
     return default_config_dir() / "config.json"
 
 
+SUPPORTED_LLM_PROVIDERS = frozenset({"openai_compatible", "ollama_external"})
+
+
+def resolve_llm_name(cfg: AppConfig, override: str | None = None) -> str:
+    """Resolve the classifier backend: explicit override, configured provider, or mock."""
+    if override:
+        return override
+    if cfg.llm.model and cfg.llm.provider in SUPPORTED_LLM_PROVIDERS:
+        return cfg.llm.provider
+    return "mock"
+
+
 def is_local_llm_host(host: str | None) -> bool:
     """True for localhost, 127.0.0.0/8, ::1, or empty (unparseable handled by caller)."""
     if not host:

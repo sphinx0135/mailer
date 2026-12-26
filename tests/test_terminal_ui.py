@@ -23,9 +23,9 @@ def test_full_screen_ui_renders_transcript_composer_and_status():
 def test_full_screen_ui_routes_input_and_does_not_echo_api_keys():
     received = []
 
-    def session(input_fn, _output_fn, password_fn, _refresh_status, _set_color):
-        received.append(input_fn("mailer> "))
-        received.append(password_fn("API key: "))
+    def session(io, _refresh_status, _set_color):
+        received.append(io.ask("mailer> "))
+        received.append(io.password("API key: "))
         return 0
 
     async def interact():
@@ -55,10 +55,10 @@ def test_setup_question_is_shown_as_an_instruction_above_the_composer():
     answers = []
     question = "Choose a provider: enter openai_compatible or ollama_external."
 
-    def session(input_fn, output_fn, _password_fn, _refresh_status, _set_color):
-        command = input_fn("mailer> ")
-        output_fn(f"Starting setup for {command}.")
-        answers.append(input_fn(question))
+    def session(io, _refresh_status, _set_color):
+        command = io.ask("mailer> ")
+        io.output(f"Starting setup for {command}.")
+        answers.append(io.ask(question, hint="openai_compatible"))
         return 0
 
     async def interact():
@@ -84,9 +84,9 @@ def test_setup_question_is_shown_as_an_instruction_above_the_composer():
     asyncio.run(interact())
 
 
-def test_input_field_shows_a_relevant_example_for_provider_questions():
-    def session(input_fn, _output_fn, _password_fn, _refresh_status, _set_color):
-        input_fn("Provider: enter openai_compatible or ollama_external:")
+def test_ask_hint_sets_the_placeholder_without_prompt_sniffing():
+    def session(io, _refresh_status, _set_color):
+        io.ask("Enter a backend:", hint="openai_compatible")
         return 0
 
     async def interact():
@@ -100,10 +100,11 @@ def test_input_field_shows_a_relevant_example_for_provider_questions():
     asyncio.run(interact())
 
 
-def test_ollama_selection_changes_the_url_example():
-    def session(input_fn, _output_fn, _password_fn, _refresh_status, _set_color):
-        input_fn("Provider: enter openai_compatible or ollama_external:")
-        input_fn("Base URL:")
+def test_setup_changes_the_url_placeholder_from_selected_provider():
+    def session(io, _refresh_status, _set_color):
+        provider = io.ask("Provider:", hint="openai_compatible")
+        base_url_hint = "http://localhost:11434/v1" if provider == "ollama_external" else "https://api.example.com/v1"
+        io.ask("Base URL:", hint=base_url_hint)
         return 0
 
     async def interact():
@@ -128,11 +129,11 @@ def test_ctrl_c_during_running_operation_requests_stop_without_exiting():
     stop_calls: list[int] = []
     operation_done = threading.Event()
 
-    def session(input_fn, output_fn, _password_fn, _refresh_status, _set_color):
-        output_fn("Working on /classify")
+    def session(io, _refresh_status, _set_color):
+        io.output("Working on /classify")
         operation_done.wait(timeout=5)
-        output_fn("Interrupted. Resume with: mailer classify --run-id run-1")
-        input_fn("mailer> ")
+        io.output("Interrupted. Resume with: mailer classify --run-id run-1")
+        io.ask("mailer> ")
         return 0
 
     async def interact():
@@ -166,9 +167,9 @@ def test_ctrl_c_at_input_prompt_still_cancels_prompt():
 
     cancelled = threading.Event()
 
-    def session(input_fn, _output_fn, _password_fn, _refresh_status, _set_color):
+    def session(io, _refresh_status, _set_color):
         try:
-            input_fn("mailer> ")
+            io.ask("mailer> ")
         except KeyboardInterrupt:
             cancelled.set()
             raise
@@ -187,11 +188,11 @@ def test_ctrl_c_at_input_prompt_still_cancels_prompt():
 
 
 def test_color_command_updates_the_terminal_palette():
-    def session(input_fn, output_fn, _password_fn, _refresh_status, set_color):
+    def session(io, _refresh_status, set_color):
         from mailer.core.chat import parse_chat_input
 
-        command = parse_chat_input(input_fn("mailer> "))
-        output_fn(set_color(command.arg))
+        command = parse_chat_input(io.ask("mailer> "))
+        io.output(set_color(command.arg))
         return 0
 
     async def interact():

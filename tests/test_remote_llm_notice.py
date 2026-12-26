@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from mailer import cli
+from mailer import cli, setup_flows
 from mailer.chat_repl import run_chat_repl
 from mailer.core.config import AppConfig, save_config
 from mailer.llm.mock import MockClassifier
@@ -102,8 +102,8 @@ def test_connect_http_non_local_with_api_key_warns(tmp_path, monkeypatch, capsys
     prompts = iter(["openai_compatible", "http://api.example.com/v1", "1"])
     monkeypatch.setattr("builtins.input", lambda *a: next(prompts))
     monkeypatch.setattr("getpass.getpass", lambda *a: "secret-key")
-    monkeypatch.setattr(cli, "list_models", lambda *a, **k: ["model-one"], raising=False)
-    monkeypatch.setattr(cli, "store_llm_api_key", lambda **k: None, raising=False)
+    monkeypatch.setattr(setup_flows, "list_models", lambda *a, **k: ["model-one"], raising=False)
+    monkeypatch.setattr(setup_flows, "store_llm_api_key", lambda **k: None, raising=False)
 
     assert cli.main(["connect"]) == 0
     out = capsys.readouterr().out
@@ -120,8 +120,8 @@ def test_connect_https_non_local_does_not_warn(tmp_path, monkeypatch, capsys):
     prompts = iter(["openai_compatible", "https://api.example.com/v1", "1"])
     monkeypatch.setattr("builtins.input", lambda *a: next(prompts))
     monkeypatch.setattr("getpass.getpass", lambda *a: "secret-key")
-    monkeypatch.setattr(cli, "list_models", lambda *a, **k: ["model-one"], raising=False)
-    monkeypatch.setattr(cli, "store_llm_api_key", lambda **k: None, raising=False)
+    monkeypatch.setattr(setup_flows, "list_models", lambda *a, **k: ["model-one"], raising=False)
+    monkeypatch.setattr(setup_flows, "store_llm_api_key", lambda **k: None, raising=False)
 
     assert cli.main(["connect"]) == 0
     assert "Warning:" not in capsys.readouterr().out

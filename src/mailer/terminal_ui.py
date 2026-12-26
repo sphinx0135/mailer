@@ -6,18 +6,16 @@ from typing import Callable, Optional
 from rich.text import Text
 from textual import events
 
+from .core.chat import ChatIO
 from .core.secrets import redact_error_text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import Input, RichLog, Static
 
 
-InputFn = Callable[[str], str]
-OutputFn = Callable[..., None]
-PasswordFn = Callable[[str], str]
 StatusRefreshFn = Callable[[], None]
 ColorChangeFn = Callable[[str], str]
-ChatSession = Callable[[InputFn, OutputFn, PasswordFn, StatusRefreshFn, ColorChangeFn], int]
+ChatSession = Callable[[ChatIO, StatusRefreshFn, ColorChangeFn], int]
 
 _CANCEL_INPUT = object()
 _PALETTES = {
@@ -88,9 +86,10 @@ _PALETTES = {
 
 
 class _InputRequest:
-    def __init__(self, prompt: str, *, secret: bool):
+    def __init__(self, prompt: str, *, secret: bool, hint: str | None = None):
         self.prompt = prompt
         self.secret = secret
+        self.hint = hint
         self.answer: Queue[object] = Queue(maxsize=1)
 
 
@@ -300,7 +299,6 @@ class MailerTuiApp(App[int]):
         self._stop_requested = False
         self._stop_notice_shown = False
         self._ui_mounted = False
-        self._selected_llm_provider: Optional[str] = None
 
     def get_css_variables(self) -> dict[str, str]:
         variables = super().get_css_variables()
@@ -381,9 +379,7 @@ class MailerTuiApp(App[int]):
     def _drive_session(self) -> None:
         try:
             result = self.session(
-                self._read,
-                self._write,
-                self._read_secret,
+                ChatIO(self._read, self._write, self._read_secret),
                 self._refresh_status,
                 self._set_color_from_session,
             )
@@ -394,14 +390,14 @@ class MailerTuiApp(App[int]):
             result = 1
         self.call_from_thread(self.exit, result)
 
-    def _read(self, prompt: str = "") -> str:
-        return self._request_input(prompt, secret=False)
+    def _read(self, prompt: str = "", *, hint: str | None = None) -> str:
+        return self._request_input(prompt, secret=False, hint=hint)
 
     def _read_secret(self, prompt: str = "") -> str:
         return self._request_input(prompt, secret=True)
 
-    def _request_input(self, prompt: str, *, secret: bool) -> str:
-        request = _InputRequest(prompt, secret=secret)
+    def _request_input(self, prompt: str, *, secret: bool, hint: str | None = None) -> str:
+        request = _InputRequest(prompt, secret=secret, hint=hint)
         self.call_from_thread(self._present_prompt, request)
         answer = request.answer.get()
         if answer is _CANCEL_INPUT:
@@ -424,8 +420,7 @@ class MailerTuiApp(App[int]):
             placeholder = "Try /help or /color navy blue"
         else:
             guide = request.prompt.strip() or "Enter the requested confirmation below."
-            example = self._example_for_prompt(request.prompt)
-            placeholder = f"Example: {example}" if example else "Type the requested value and press Enter"
+            placeholder = f"Example: {request.hint}" if request.hint else "Type the requested value and press Enter"
         self.query_one("#prompt-guide", Static).update(guide)
         self.query_one("#prompt-label", Static).update(label)
         composer = self.query_one("#composer", Input)
@@ -433,27 +428,6 @@ class MailerTuiApp(App[int]):
         composer.placeholder = placeholder
         composer.disabled = False
         composer.focus()
-
-    def _example_for_prompt(self, prompt: str) -> Optional[str]:
-        normalized = prompt.lower()
-        if "base url" in normalized or normalized == "url":
-            if self._selected_llm_provider == "ollama_external":
-                return "http://localhost:11434/v1"
-            return "https://api.example.com/v1"
-        examples = (
-            (("provider",), "openai_compatible"),
-            (("api key",), None),
-            (("model number", "choose a model", "model:"), "1"),
-            (("gmail account", "account name"), "personal"),
-            (("credentials json", "credentials.json"), "~/Downloads/credentials.json"),
-            (("oauth token", "token file"), "~/.local/state/mailer/gmail-token.json"),
-            (("type apply", "rewrite"), "APPLY"),
-            (("type delete", "permanently empty"), "DELETE"),
-        )
-        for markers, example in examples:
-            if any(marker in normalized for marker in markers):
-                return example
-        return None
 
     def _handle_input_submitted(self, event: Input.Submitted) -> None:
         request = self._active_request
@@ -473,9 +447,6 @@ class MailerTuiApp(App[int]):
     def _append_user_input(self, value: str) -> None:
         entry = f"You: {value}"
         self.transcript_entries.append(entry)
-        normalized = value.strip().lower()
-        if normalized in {"openai_compatible", "ollama_external"}:
-            self._selected_llm_provider = normalized
         colors = _PALETTES[self.color_name]
         self.query_one("#transcript", RichLog).write(
             Text.assemble(("You  ", colors["accent"]), (value, colors["text"]))

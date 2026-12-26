@@ -4,9 +4,9 @@ import getpass
 from typing import Callable, Optional
 
 from .core.chat import (
+    ChatIO,
     ChatPolicy,
     ChatRunner,
-    CleanTrashSpec,
     parse_action_command,
     parse_chat_input,
     parse_clean_trash_spec,
@@ -53,12 +53,21 @@ def _render_progress(
         output_fn(f"[apply] {info.get('index',0)+1}/{info.get('total',0)} {info.get('message_id')} -> {info.get('status')}")
 
 
+def _plain_input(prompt: str = "", *, hint: str | None = None) -> str:
+    del hint
+    return input(prompt)
+
+
+def plain_chat_io() -> ChatIO:
+    return ChatIO(_plain_input, print, getpass.getpass)
+
+
 def run_chat_repl(
     runner: ChatRunner,
     *,
     default_limit: Optional[int] = None,
-    on_connect: Optional[Callable[..., int]] = None,
-    on_login: Optional[Callable[..., int]] = None,
+    on_connect: Optional[Callable[[ChatIO], int]] = None,
+    on_login: Optional[Callable[[ChatIO], int]] = None,
     on_color: Optional[Callable[[str], str]] = None,
     use_tui: bool = False,
     status_text: str = "Mail not configured | Model not configured",
@@ -70,16 +79,14 @@ def run_chat_repl(
         except ImportError:
             print("Full-screen UI unavailable; using plain mode.")
         else:
-            def session(input_fn, output_fn, password_fn, refresh_status, set_color):
+            def session(io: ChatIO, refresh_status, set_color):
                 return _run_chat_session(
                     runner,
+                    io,
                     default_limit=default_limit,
                     on_connect=on_connect,
                     on_login=on_login,
                     on_color=on_color or set_color,
-                    input_fn=input_fn,
-                    output_fn=output_fn,
-                    password_fn=password_fn,
                     refresh_status=refresh_status,
                     show_banner=False,
                 )
@@ -92,13 +99,11 @@ def run_chat_repl(
             )
     return _run_chat_session(
         runner,
+        plain_chat_io(),
         default_limit=default_limit,
         on_connect=on_connect,
         on_login=on_login,
         on_color=on_color,
-        input_fn=input,
-        output_fn=print,
-        password_fn=getpass.getpass,
         refresh_status=lambda: None,
         show_banner=True,
     )
@@ -106,24 +111,23 @@ def run_chat_repl(
 
 def _run_chat_session(
     runner: ChatRunner,
+    io: ChatIO,
     *,
     default_limit: Optional[int],
-    on_connect: Optional[Callable[..., int]],
-    on_login: Optional[Callable[..., int]],
+    on_connect: Optional[Callable[[ChatIO], int]],
+    on_login: Optional[Callable[[ChatIO], int]],
     on_color: Optional[Callable[[str], str]],
-    input_fn: Callable[..., str],
-    output_fn: Callable[..., None],
-    password_fn: Callable[[str], str],
     refresh_status: Callable[[], None],
     show_banner: bool,
 ) -> int:
+    output_fn = io.output
     policy = ChatPolicy()
     if show_banner:
         output_fn("mailer chat - type /help for commands, /exit to quit")
     try:
         while True:
             try:
-                line = input_fn("mailer> ")
+                line = io.ask("mailer> ")
             except EOFError:
                 output_fn()
                 return 0
@@ -149,11 +153,7 @@ def _run_chat_session(
                     if setup is None:
                         output_fn(f"/{kind} is unavailable in this session.")
                     else:
-                        if setup(
-                            input_fn=input_fn,
-                            output_fn=output_fn,
-                            password_fn=password_fn,
-                        ) == 0:
+                        if setup(io) == 0:
                             refresh_status()
                     continue
                 if kind == "color":
@@ -213,10 +213,10 @@ def _run_chat_session(
                     output_fn("Plan only: nothing in the mailbox changes until /apply.")
                     target = counts.get('selected', counts.get('eligible', 0)) if filters.is_filtered else counts.get('eligible', 0)
                     if action in {IntendedAction.TRASH, IntendedAction.TAG_AND_ARCHIVE}:
-                        confirm = input_fn(f"Type APPLY to rewrite {target} message(s): ").strip()
+                        confirm = io.ask(f"Type APPLY to rewrite {target} message(s): ", hint="APPLY").strip()
                         confirmed = confirm == "APPLY"
                     else:
-                        confirm = input_fn(f"Rewrite {target} message(s)? [y/N]: ").strip().lower()
+                        confirm = io.ask(f"Rewrite {target} message(s)? [y/N]: ", hint="y").strip().lower()
                         confirmed = confirm in {"y", "yes"}
                     if not confirmed:
                         output_fn("Aborted. No changes made.")
@@ -257,7 +257,7 @@ def _run_chat_session(
                         output_fn("Trash is empty (no matching messages).")
                         continue
                     output_fn(f"Permanent deletion preview: {preview.count} message(s) in Trash (cannot be undone).")
-                    confirm = input_fn("Type DELETE to permanently empty Trash: ").strip()
+                    confirm = io.ask("Type DELETE to permanently empty Trash: ", hint="DELETE").strip()
                     if confirm != "DELETE":
                         output_fn("Cancelled.")
                         continue
@@ -309,7 +309,7 @@ def _run_chat_session(
                         output_fn("No pending actions to apply.")
                         continue
                     output_fn(f"Apply {preview.pending} action(s)? type APPLY to confirm:")
-                    confirm = input_fn("Type APPLY to apply these actions: ").strip()
+                    confirm = io.ask("Type APPLY to apply these actions: ", hint="APPLY").strip()
                     if confirm != "APPLY":
                         output_fn("Apply cancelled.")
                         continue

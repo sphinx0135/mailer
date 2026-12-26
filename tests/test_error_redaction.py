@@ -97,7 +97,7 @@ class _InteractiveInput:
 
 
 def test_connect_error_output_redacts_secrets(monkeypatch, tmp_path, capsys):
-    from mailer import cli
+    from mailer import cli, setup_flows
 
     monkeypatch.setenv("mailer_LLM_API_KEY", "sk-env-secret-123")
     monkeypatch.setattr(cli, "default_config_path", lambda: tmp_path / "config.json")
@@ -109,7 +109,7 @@ def test_connect_error_output_redacts_secrets(monkeypatch, tmp_path, capsys):
     def boom(*_a, **_k):
         raise RuntimeError("server echoed Bearer tok-connect-111 and sk-env-secret-123")
 
-    monkeypatch.setattr(cli, "list_models", boom, raising=False)
+    monkeypatch.setattr(setup_flows, "list_models", boom, raising=False)
     assert cli.main(["connect"]) == 1
     out = capsys.readouterr().out
     assert "tok-connect-111" not in out
@@ -118,7 +118,7 @@ def test_connect_error_output_redacts_secrets(monkeypatch, tmp_path, capsys):
 
 
 def test_login_error_output_redacts_secrets(monkeypatch, tmp_path, capsys):
-    from mailer import cli
+    from mailer import cli, setup_flows
 
     monkeypatch.setenv("mailer_LLM_API_KEY", "sk-env-secret-123")
     credentials_path = tmp_path / "credentials.json"
@@ -131,7 +131,7 @@ def test_login_error_output_redacts_secrets(monkeypatch, tmp_path, capsys):
     def boom(*_a, **_k):
         raise RuntimeError("server echoed Bearer tok-login-222 and sk-env-secret-123")
 
-    monkeypatch.setattr(cli, "_test_gmail_connection", boom, raising=False)
+    monkeypatch.setattr(setup_flows, "_test_gmail_connection", boom, raising=False)
     assert cli.main(["login"]) == 1
     out = capsys.readouterr().out
     assert "tok-login-222" not in out

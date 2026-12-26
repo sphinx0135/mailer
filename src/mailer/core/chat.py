@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import shlex
 from dataclasses import dataclass, field
-from typing import Any, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Optional, Protocol, runtime_checkable
 
 from .models import Category, IntendedAction
 
@@ -107,6 +107,18 @@ class CleanTrashResult:
     count: int = 0
     errors: list[str] = field(default_factory=list)
     error: str = ""
+
+
+@dataclass(slots=True)
+class ChatIO:
+    """Bundled input/output/password callables shared by the plain REPL and full-screen UI."""
+
+    input: Callable[..., str]
+    output: Callable[..., None]
+    password: Callable[[str], str]
+
+    def ask(self, prompt: str = "", *, hint: str | None = None) -> str:
+        return self.input(prompt, hint=hint)
 
 
 @runtime_checkable

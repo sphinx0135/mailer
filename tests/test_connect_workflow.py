@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mailer import cli
+from mailer import cli, setup_flows
 from mailer.core import secrets
 from mailer.core.config import AppConfig, LLMConfig, load_config, save_config
 from mailer.llm import openai_compatible
@@ -52,8 +52,8 @@ def test_connect_configures_llm_without_relogging_gmail(monkeypatch, tmp_path):
         lambda _provider: (_ for _ in ()).throw(AssertionError("connect must not log into Gmail")),
         raising=False,
     )
-    monkeypatch.setattr(cli, "list_models", lambda _config, api_key=None: ["model-one", "model-two"], raising=False)
-    monkeypatch.setattr(cli, "store_llm_api_key", lambda provider, secret: stored_keys.append((provider, secret)), raising=False)
+    monkeypatch.setattr(setup_flows, "list_models", lambda _config, api_key=None: ["model-one", "model-two"], raising=False)
+    monkeypatch.setattr(setup_flows, "store_llm_api_key", lambda provider, secret: stored_keys.append((provider, secret)), raising=False)
 
     assert cli.main(["connect"]) == 0
 
@@ -97,7 +97,7 @@ def test_login_configures_gmail_without_changing_llm(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "default_config_path", lambda: config_path)
     monkeypatch.setattr(cli.sys, "stdin", _InteractiveInput())
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(prompts))
-    monkeypatch.setattr(cli, "_test_gmail_connection", lambda provider: checked_gmail.append(provider), raising=False)
+    monkeypatch.setattr(setup_flows, "_test_gmail_connection", lambda provider: checked_gmail.append(provider), raising=False)
 
     assert cli.main(["login"]) == 0
     saved = load_config(config_path)
@@ -157,13 +157,13 @@ def test_connect_prefers_environment_key_without_prompting_or_storing(monkeypatc
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(prompts))
     monkeypatch.setattr("getpass.getpass", lambda _prompt="": (_ for _ in ()).throw(AssertionError("must not prompt")))
     monkeypatch.setattr(
-        cli,
+        setup_flows,
         "list_models",
         lambda _config, api_key=None: checked_keys.append(api_key) or ["model-one"],
         raising=False,
     )
     monkeypatch.setattr(
-        cli,
+        setup_flows,
         "store_llm_api_key",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("must not store")),
         raising=False,

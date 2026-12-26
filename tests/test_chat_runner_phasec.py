@@ -47,8 +47,8 @@ def test_repl_dispatches_login_and_connect_callbacks(monkeypatch):
 
     rc = run_chat_repl(
         r,
-        on_connect=lambda **_io: calls.append("connect") or 0,
-        on_login=lambda **_io: calls.append("login") or 0,
+        on_connect=lambda _io: calls.append("connect") or 0,
+        on_login=lambda _io: calls.append("login") or 0,
     )
 
     assert rc == 0
@@ -130,11 +130,15 @@ def test_full_screen_mode_uses_existing_command_dispatch(monkeypatch):
     received_output = []
 
     def run_session(session, **_kwargs):
+        from mailer.core.chat import ChatIO
+
         inputs = iter(["/review", "/exit"])
         return session(
-            lambda _prompt="": next(inputs),
-            lambda *values, **_kwargs: received_output.append(" ".join(map(str, values))),
-            lambda _prompt="": "",
+            ChatIO(
+                lambda _prompt="", **_hint: next(inputs),
+                lambda *values, **_kwargs: received_output.append(" ".join(map(str, values))),
+                lambda _prompt="": "",
+            ),
             lambda: None,
             lambda _name: "Color changed.",
         )
