@@ -50,7 +50,13 @@ rm -rf build dist
 find src tests -type d \( -name '__pycache__' -o -name '.pytest_cache' \) -prune -exec rm -rf {} + 2>/dev/null || true
 
 echo "[build] pyinstaller (onefile)"
-"${python_cmd[@]}" -m PyInstaller --noconfirm --clean --name mailer --onefile --console --paths src --collect-submodules mailer --add-data "pyproject.toml;." src/mailer/__main__.py
+icon_args=()
+if [[ -f assets/mailer.ico ]]; then
+    icon_args=(--icon "assets/mailer.ico")
+else
+    echo "[warn] assets/mailer.ico not found; building without custom icon (place your icon at assets/mailer.ico)"
+fi
+"${python_cmd[@]}" -m PyInstaller --noconfirm --clean --name mailer --onefile --console --paths src --collect-submodules mailer --add-data "pyproject.toml;." ${icon_args[@]+"${icon_args[@]}"} src/mailer/__main__.py
 
 if [[ ! -f dist/mailer.exe ]]; then
     echo "Build finished, but dist/mailer.exe was not created." >&2

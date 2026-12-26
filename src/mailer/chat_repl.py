@@ -35,6 +35,8 @@ Commands:
                                opts: older-than <days>, from <sender>, limit <n>
   /policy                      Show current instructions and overrides
   /clear                       Clear instructions and overrides
+  /cls                         Clear the screen (keeps session/policy)
+  /new                         Start a fresh session (clears screen + policy; keeps config/credentials)
   /help                        Show this help
   /exit                        Quit
 """
@@ -58,8 +60,13 @@ def _plain_input(prompt: str = "", *, hint: str | None = None) -> str:
     return input(prompt)
 
 
+def _plain_clear_screen() -> None:
+    # ANSI clear + home; works in Windows Terminal/PowerShell and most terminals.
+    print("\033[2J\033[H", end="", flush=True)
+
+
 def plain_chat_io() -> ChatIO:
-    return ChatIO(_plain_input, print, getpass.getpass)
+    return ChatIO(_plain_input, print, getpass.getpass, clear_screen=_plain_clear_screen)
 
 
 def run_chat_repl(
@@ -175,9 +182,24 @@ def _run_chat_session(
                         for cat, action in sorted(policy.overrides.items(), key=lambda kv: kv[0].value):
                             output_fn(f"override: {cat.value} -> {action.value}")
                     continue
-                if kind == "clear":
+                if kind in {"clear", "cls"}:
+                    if cmd.arg.strip():
+                        output_fn(f"Usage: /{kind}")
+                        continue
                     policy.clear()
-                    output_fn("Session policy cleared.")
+                    io.clear_screen()
+                    output_fn("Session policy cleared. Screen cleared (config/credentials unchanged).")
+                    continue
+                if kind == "new":
+                    if cmd.arg.strip():
+                        output_fn("Usage: /new")
+                        continue
+                    policy.clear()
+                    io.clear_screen()
+                    if show_banner:
+                        output_fn("mailer chat - type /help for commands, /exit to quit")
+                    output_fn("Started a new session (policy cleared; config/credentials unchanged).")
+                    refresh_status()
                     continue
 
                 if kind == "set_action":

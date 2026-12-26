@@ -369,17 +369,17 @@ class MailerTuiApp(App[int]):
             )
         elif short:
             self.query_one("#command-hints", Static).update(
-                "/help /connect /login /color /exit | read-only until /apply"
+                "/help /login /cls /new /exit | read-only until /apply"
             )
         else:
             self.query_one("#command-hints", Static).update(
-                "Ctrl+C interrupt   /help   /connect   /login   /color   /classify   /review   /exit"
+                "Ctrl+C interrupt   /help   /connect   /login   /cls   /new   /color   /review   /exit"
             )
 
     def _drive_session(self) -> None:
         try:
             result = self.session(
-                ChatIO(self._read, self._write, self._read_secret),
+                ChatIO(self._read, self._write, self._read_secret, clear_screen=self._clear_screen),
                 self._refresh_status,
                 self._set_color_from_session,
             )
@@ -461,6 +461,14 @@ class MailerTuiApp(App[int]):
     def _write(self, *values: object, sep: str = " ", end: str = "\n", **_kwargs) -> None:
         text = sep.join(str(value) for value in values) + end
         self.call_from_thread(self._append_output, text.rstrip("\n"))
+
+    def _clear_transcript(self) -> None:
+        log = self.query_one("#transcript", RichLog)
+        log.clear()
+        self.transcript_entries.clear()
+
+    def _clear_screen(self) -> None:
+        self.call_from_thread(self._clear_transcript)
 
     def _refresh_status(self) -> None:
         if self.status_provider is None:

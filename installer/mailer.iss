@@ -23,6 +23,11 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 CloseApplications=yes
+; Single shared icon asset used by both the installer and the built EXE.
+; Replace assets/ICON_PLACEHOLDER.txt by adding a real Windows .ico at assets/mailer.ico.
+#ifexist "..\assets\mailer.ico"
+SetupIconFile=..\assets\mailer.ico
+#endif
 UninstallDisplayIcon={app}\mailer.exe
 UninstallDisplayName=mailer
 

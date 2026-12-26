@@ -1,10 +1,15 @@
-# Mailer v1.0.0
+# Mailer v1.0.1
 
 **Mailer** is a command-line tool that triages a large inbox. It classifies your mail, shows you a plan you can review, and changes your mailbox only after you explicitly confirm.
 
-> **Status:** v1.0.0. IMAP is the most complete path. Gmail and Microsoft Graph are included but have **not yet been validated against live accounts**. Try it on a test account or a small slice of mail first.
+> **Status:** v1.0.1. IMAP is the most complete path. Gmail and Microsoft Graph are included but have **not yet been validated against live accounts**. Try it on a test account or a small slice of mail first.
 >
 > **Documentation:** [README.md](README.md) for the overview, [GUIDE.md](GUIDE.md) for a step-by-step walkthrough.
+
+## What's new in 1.0.1
+
+- **Gmail login accepts file selection and pasted paths.** `/login` (and `mailer login`) now accepts `browse` (or `pick`) at the OAuth credentials prompt to open a native file picker, so you can select your downloaded Google OAuth Desktop `credentials.json` without typing the path. Pasted paths are also cleaned (quoted paths and PowerShell drag/drop `& '...'` forms), and the missing-file error now explains what file is expected.
+- **Chat session commands.** Added `/cls` (alias of clear-screen/session reset behavior) and `/new`. `/clear` and `/cls` clear the screen and reset the current session policy/instructions while keeping saved config and credentials. `/new` starts a fresh chat session (clears screen + policy) while keeping saved config/credentials on disk.
 
 ## Highlights
 

@@ -1,6 +1,6 @@
-# Mailer user guide
+# Mailer user GUIDE
 
-A step-by-step guide to setting up Mailer and triaging an inbox safely. For a feature overview and command reference, see [README.md](README.md); for what changed in this version, see [RELEASE_NOTES.md](RELEASE_NOTES.md).
+A step-by-step GUIDE to setting up Mailer and triaging an inbox safely. For a feature overview and command reference, see [README.md](README.md); for what changed in this version, see [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 Mailer runs on **v1.0.0**. IMAP is the most complete path; Gmail and Microsoft Graph have not been validated against live accounts. Try Mailer on a test account or a small batch of mail first.
 

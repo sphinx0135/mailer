@@ -116,9 +116,13 @@ class ChatIO:
     input: Callable[..., str]
     output: Callable[..., None]
     password: Callable[[str], str]
+    clear_screen: Callable[[], None] = lambda: None
 
     def ask(self, prompt: str = "", *, hint: str | None = None) -> str:
         return self.input(prompt, hint=hint)
+
+    def clear(self) -> None:
+        self.clear_screen()
 
 
 @runtime_checkable
@@ -297,8 +301,14 @@ def parse_chat_input(line: str) -> ChatCommand:
         return ChatCommand("help")
     if cmd in {"/connect", "/login", "/color"}:
         return ChatCommand(cmd.lstrip("/"), arg)
-    if cmd in {"/classify", "/review", "/report", "/apply", "/policy", "/clear"}:
+    if cmd in {"/classify", "/review", "/report", "/apply", "/policy"}:
         return ChatCommand(cmd.lstrip("/"), arg)
+    if cmd == "/clear":
+        return ChatCommand("clear", arg)
+    if cmd == "/cls":
+        return ChatCommand("cls", arg)
+    if cmd == "/new":
+        return ChatCommand("new", arg)
     if cmd == "/undo":
         return ChatCommand("undo", arg)
     if cmd == "/instruction":

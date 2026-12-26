@@ -30,6 +30,44 @@ def _default_io() -> ChatIO:
     return ChatIO(plain_input, print, getpass.getpass)
 
 
+def _clean_path_input(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        value = value[1:-1].strip()
+    # PowerShell drag/drop can prefix with & '...'
+    if value.lower().startswith("& "):
+        value = value[2:].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1].strip()
+    return value
+
+
+def _pick_json_file(*, title: str) -> str | None:
+    """Open a native file picker when available. Returns selected path or None."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception:
+        return None
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askopenfilename(
+            title=title,
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        return selected or None
+    finally:
+        try:
+            root.destroy()  # type: ignore[name-defined]
+        except Exception:
+            pass
+
+
 def _test_gmail_connection(provider_config) -> None:
     from .providers.gmail import GmailConfig, verify_gmail_connection
 
@@ -143,13 +181,25 @@ def _login(
         hint="personal",
     ).strip() or default_account
     default_credentials = cfg.provider.gmail_credentials_file if is_gmail else ""
-    credentials_file = io.ask(
-        f"Path to your downloaded OAuth credentials JSON [{default_credentials}]: ",
-        hint="~/Downloads/credentials.json",
-    ).strip() or default_credentials
+    credentials_file = _clean_path_input(
+        io.ask(
+            f"Path to your downloaded OAuth credentials JSON (type 'browse' to choose a file) [{default_credentials}]: ",
+            hint="browse",
+        )
+    )
+    if credentials_file.lower() in {"browse", "pick", "file", "chooser"}:
+        picked = _pick_json_file(title="Select Gmail OAuth credentials JSON")
+        if not picked:
+            raise ConfigError("No credentials file selected. Run /login again and choose a JSON file.")
+        credentials_file = picked
+    if not credentials_file:
+        credentials_file = default_credentials
     credentials_path = Path(credentials_file).expanduser() if credentials_file else None
     if credentials_path is None or not credentials_path.is_file():
-        raise ConfigError("A readable Gmail OAuth credentials JSON file is required.")
+        raise ConfigError(
+            "A readable Gmail OAuth credentials JSON file is required. "
+            "Download a Google OAuth Desktop 'credentials.json' and provide its path (or type 'browse')."
+        )
     cfg.provider.gmail_credentials_file = str(credentials_path.resolve())
     default_token = cfg.provider.gmail_token_file if is_gmail else str(default_state_dir() / "gmail-token.json")
     token_file = io.ask(

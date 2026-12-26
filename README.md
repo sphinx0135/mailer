@@ -2,7 +2,7 @@
  
 Mailer is a command-line tool for triaging a large inbox. It classifies your messages, shows you a plan you can review, and changes your mailbox **only after you explicitly confirm**. Everything is undoable except permanently emptying Trash.
  
-> **Status: v1.0.0.** IMAP is the most complete path. Gmail and Microsoft Graph are included but have not yet been validated against live accounts. Try Mailer on a test account, or a small slice of mail, before pointing it at an inbox you care about. See [Status](#status).
+> **Status: v1.0.1.** IMAP is the most complete path. Gmail and Microsoft Graph are included but have not yet been validated against live accounts. Try Mailer on a test account, or a small slice of mail, before pointing it at an inbox you care about. See [Status](#status).
 >
 > New here? Follow the [user GUIDE](GUIDE.md) for a step-by-step walkthrough from setup to safe bulk triage.
  
@@ -151,7 +151,7 @@ Plain text becomes a triage instruction for the next `/classify`. Slash commands
 | `/tag <category> [filters]` | Plan tag-only (y/N) |
 | `/keep <category> [filters]` | Plan leaving mail alone (y/N) |
 | `/clean-trash [opts]` | Permanently empty Trash (type `DELETE`, irreversible) |
-| `/policy`, `/clear` | Show or clear current instructions and overrides |
+| `/policy`, `/clear`, `/cls`, `/new` | Show or reset session policy; clear screen / start fresh session (keeps config/credentials) |
 | `/help`, `/exit` | Help and quit |
  
 Filters: `from:<text>`, `subject:<text>`, `newer-than:<days>`, `older-than:<days>`, `limit:<n>`. Quote values with spaces, for example `from:"daily deals"`.
