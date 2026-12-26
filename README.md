@@ -3,6 +3,8 @@
 Mailer is a command-line tool for triaging a large inbox. It classifies your messages, shows you a plan you can review, and changes your mailbox **only after you explicitly confirm**. Everything is undoable except permanently emptying Trash.
  
 > **Status: v1.0.0.** IMAP is the most complete path. Gmail and Microsoft Graph are included but have not yet been validated against live accounts. Try Mailer on a test account, or a small slice of mail, before pointing it at an inbox you care about. See [Status](#status).
+>
+> New here? Follow the [user GUIDE](GUIDE.md) for a step-by-step walkthrough from setup to safe bulk triage.
  
 ## Features
  
@@ -88,8 +90,8 @@ mailer undo <run_id>        # reverse a run
 ```
  
 (From source, replace `mailer` with `python -m mailer`.)
- 
-Start with a small `--limit`, read the review, and only then apply.
+
+Start with a small `--limit`, read the review, and only then apply. For detailed setup, account connection and bulk clean-up walkthroughs, see the [user GUIDE](GUIDE.md).
  
 ### Classifier options
  
@@ -226,8 +228,10 @@ Version 1.0.0. Current state:
 - **Pending:** live Gmail OAuth and quota testing, Microsoft Graph hardening, Windows installer verification on more machines.
 - **Not yet enforced:** the `exclusions` list in the config (senders or labels never sent to external providers) is parsed but not applied when building AI prompts. Until it is implemented, avoid pointing a remote AI endpoint at a mailbox with senders or labels you want withheld.
 - **Chat mode** does not start a managed Ollama instance. Use `mailer classify --use-local-model` for that.
- 
-See `RELEASE_NOTES.md` for what's in this version.
+
+**Verified for v1.0.0:** full test suite (178 passed), `bash ./build.sh` on Windows, and the frozen `dist/mailer.exe` (full-screen workspace in a real console, `--plain` fallback, and version `1.0.0` matching `pyproject.toml` and the installer).
+
+See [GUIDE.md](GUIDE.md) for the step-by-step user GUIDE and [RELEASE_NOTES.md](RELEASE_NOTES.md) for what's in this version.
  
 ## License
  

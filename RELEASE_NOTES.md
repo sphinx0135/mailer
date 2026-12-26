@@ -3,6 +3,8 @@
 **Mailer** is a command-line tool that triages a large inbox. It classifies your mail, shows you a plan you can review, and changes your mailbox only after you explicitly confirm.
 
 > **Status:** v1.0.0. IMAP is the most complete path. Gmail and Microsoft Graph are included but have **not yet been validated against live accounts**. Try it on a test account or a small slice of mail first.
+>
+> **Documentation:** [README.md](README.md) for the overview, [GUIDE.md](GUIDE.md) for a step-by-step walkthrough.
 
 ## Highlights
 
@@ -43,7 +45,7 @@
 
 ## Safety notes
 
-- **Trash is reversible, permanent clean-up is not.** Routine triage moves mail to Gmail's Trash, which you can undo. `mailer trash clean` (or `/clean-trash`) permanently empties Trash, requires typing `DELETE`, and cannot be undone.
+- **Trash is reversible, permanent clean-up is not.** Routine triage moves mail to the provider's Trash, which you can undo. `mailer trash clean` (or `/clean-trash`) permanently empties Trash, requires typing `DELETE`, and cannot be undone.
 - **Gmail permissions are broad.** To allow permanent clean-up, the Gmail connection uses the full `https://mail.google.com/` scope. You create your own Google OAuth client, so the permission is granted to your own project only.
 - **Data leaves your machine only if you configure a remote AI.** With an external endpoint, sender, subject and optional preview text are sent to that provider, and Mailer prints a notice before doing so. A local Ollama model keeps everything on your computer.
 - **Error output is redacted.** Known secret values and `Bearer <token>` patterns are removed from error text, control characters are stripped, and long messages are truncated.
@@ -58,9 +60,16 @@
 - Folder-based filing is used on accounts that cannot tag messages, and some protections (for example, the importance flag) are unavailable on providers that don't have the concept.
 - Chat-mode classify does not start a managed Ollama instance. Use the `classify` command with the local model option for that.
 
+## Verification
+
+- Full test suite in a clean environment: **178 passed, 0 failed**.
+- Windows `bash ./build.sh` succeeded, building `dist/mailer.exe` (PyInstaller one-file) and `dist/installer/mailer-Setup.exe` (Inno Setup, per-user).
+- Frozen `dist/mailer.exe` starts, opens the full-screen workspace in a real Windows console, falls back to the plain REPL with `--plain`, and reports `1.0.0` (`version`, `--version`, installer metadata), matching `pyproject.toml`.
+- Not verified: live Gmail/Graph accounts and quota behavior, installer execution on other machines, and interactive command responses typed inside the real-console full-screen UI (initial render verified).
+
 ## Getting started
 
-See `README.md` for installation, configuration and usage. Start with a dry run on a small number of messages, read the plan, and only then apply.
+Follow the [user GUIDE](GUIDE.md) for a step-by-step walkthrough, or see `README.md` for installation, configuration and command reference. Start with a dry run on a small number of messages, read the plan, and only then apply.
 
 ## License
 

@@ -38,9 +38,9 @@ def test_full_screen_ui_routes_input_and_does_not_echo_api_keys():
             await pilot.pause()
 
             assert composer.password is True
-            guide = str(app.query_one("#prompt-guide", Static).content)
-            assert "API key:" in guide
-            assert "hidden while you type" in guide
+            GUIDE = str(app.query_one("#prompt-GUIDE", Static).content)
+            assert "API key:" in GUIDE
+            assert "hidden while you type" in GUIDE
             composer.value = "private-api-key"
             await pilot.press("enter")
             await pilot.pause()
@@ -70,14 +70,14 @@ def test_setup_question_is_shown_as_an_instruction_above_the_composer():
             await pilot.press("enter")
             await pilot.pause()
 
-            guide_widgets = app.query("#prompt-guide")
-            guide_text = str(guide_widgets.first().content) if guide_widgets else ""
+            GUIDE_widgets = app.query("#prompt-GUIDE")
+            GUIDE_text = str(GUIDE_widgets.first().content) if GUIDE_widgets else ""
             placeholder = composer.placeholder
             composer.value = "ollama_external"
             await pilot.press("enter")
             await pilot.pause()
 
-            assert guide_text == question
+            assert GUIDE_text == question
             assert placeholder == "Example: openai_compatible"
             assert answers == ["ollama_external"]
 

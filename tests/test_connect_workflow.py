@@ -174,7 +174,7 @@ def test_connect_prefers_environment_key_without_prompting_or_storing(monkeypatc
     assert checked_keys == ["environment-key"]
 
 
-def test_connect_parser_exposes_the_guided_command():
+def test_connect_parser_exposes_the_GUIDEd_command():
     args = cli.build_parser().parse_args(["connect"])
     assert args.command == "connect"
 

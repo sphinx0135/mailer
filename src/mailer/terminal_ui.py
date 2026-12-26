@@ -131,7 +131,7 @@ class MailerTuiApp(App[int]):
         scrollbar-color: $accent $surface;
     }
 
-    #prompt-guide {
+    #prompt-GUIDE {
         height: auto;
         min-height: 2;
         max-height: 3;
@@ -217,7 +217,7 @@ class MailerTuiApp(App[int]):
         height: 3;
     }
 
-    #prompt-guide.narrow {
+    #prompt-GUIDE.narrow {
         max-height: 2;
     }
 
@@ -243,7 +243,7 @@ class MailerTuiApp(App[int]):
         padding: 0 1;
     }
 
-    #prompt-guide.short {
+    #prompt-GUIDE.short {
         max-height: 2;
         padding: 0 1;
     }
@@ -323,7 +323,7 @@ class MailerTuiApp(App[int]):
             yield Static("mailer / inbox", id="brand")
             yield Static("Triage workspace", id="workspace")
         yield RichLog(id="transcript", wrap=True, markup=False, auto_scroll=True)
-        yield Static("Type a request, or choose a slash command below.", id="prompt-guide")
+        yield Static("Type a request, or choose a slash command below.", id="prompt-GUIDE")
         with Horizontal(id="composer-row"):
             yield Static("you", id="prompt-label")
             yield Input(placeholder="Type a message or /command", id="composer")
@@ -351,7 +351,7 @@ class MailerTuiApp(App[int]):
         for selector in (
             "#topbar",
             "#workspace",
-            "#prompt-guide",
+            "#prompt-GUIDE",
             "#composer-row",
             "#prompt-label",
             "#composer",
@@ -413,15 +413,15 @@ class MailerTuiApp(App[int]):
         is_message = request.prompt.strip() in {"", "mailer>"}
         label = "private" if request.secret else ("you" if is_message else "answer")
         if request.secret:
-            guide = f"{request.prompt.strip()} Input stays hidden while you type."
+            GUIDE = f"{request.prompt.strip()} Input stays hidden while you type."
             placeholder = "API key is hidden"
         elif is_message:
-            guide = "Type a request, or choose a slash command below."
+            GUIDE = "Type a request, or choose a slash command below."
             placeholder = "Try /help or /color navy blue"
         else:
-            guide = request.prompt.strip() or "Enter the requested confirmation below."
+            GUIDE = request.prompt.strip() or "Enter the requested confirmation below."
             placeholder = f"Example: {request.hint}" if request.hint else "Type the requested value and press Enter"
-        self.query_one("#prompt-guide", Static).update(guide)
+        self.query_one("#prompt-GUIDE", Static).update(GUIDE)
         self.query_one("#prompt-label", Static).update(label)
         composer = self.query_one("#composer", Input)
         composer.password = request.secret
@@ -437,7 +437,7 @@ class MailerTuiApp(App[int]):
         self.query_one("#composer", Input).value = ""
         self.query_one("#composer", Input).disabled = True
         self.query_one("#prompt-label", Static).update("working")
-        self.query_one("#prompt-guide", Static).update("Working...")
+        self.query_one("#prompt-GUIDE", Static).update("Working...")
         request.answer.put(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
